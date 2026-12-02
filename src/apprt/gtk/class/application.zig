@@ -271,6 +271,13 @@ pub const Application = extern struct {
         // logging system rather than just getting dumped directly to stderr.
         _ = glib.logSetWriterFunc(glibLogWriterFunction, null, null);
 
+        // The AT-SPI bridge fetches our program and application names
+        // when the application initializes and establishes itself over D-Bus.
+        // We must do it now since otherwise the application won't have a name
+        // to identify as.
+        glib.setPrgname("Ghostty");
+        glib.setApplicationName("Ghostty");
+
         // Log our GTK versions
         try gtk_version.logVersion();
         try adw_version.logVersion();
@@ -797,6 +804,7 @@ pub const Application = extern struct {
             .toggle_maximize => Action.toggleMaximize(target),
             .toggle_fullscreen => Action.toggleFullscreen(target),
             .toggle_quick_terminal => return Action.toggleQuickTerminal(self),
+            .toggle_background_opacity => return Action.toggleBackgroundOpacity(target),
             .toggle_tab_overview => return Action.toggleTabOverview(target),
             .toggle_window_decorations => return Action.toggleWindowDecorations(target),
             .toggle_command_palette => return Action.toggleCommandPalette(target),
@@ -815,7 +823,6 @@ pub const Application = extern struct {
             .close_all_windows,
             .float_window,
             .toggle_visibility,
-            .toggle_background_opacity,
             .render_inspector,
             .renderer_health,
             .color_change,
@@ -2014,18 +2021,16 @@ pub const Application = extern struct {
             return;
         }
 
-        // Convert the u64 to a core surface by using it as a surface ID.
         // A value of zero means that there was no target surface for the
         // notification so we don't focus any surface.
         const surface_id = parameter.getUint64();
         if (surface_id == 0) return;
-        const surface = self.core().findSurfaceByID(surface_id) orelse return;
 
         _ = self.core().mailbox.push(
             global.io(),
             .{
                 .surface_message = .{
-                    .surface = surface,
+                    .surface_id = surface_id,
                     .message = .present_surface,
                 },
             },
@@ -2877,7 +2882,7 @@ const Action = struct {
     pub fn render(target: apprt.Target) void {
         switch (target) {
             .app => {},
-            .surface => |v| v.rt_surface.surface.redraw(),
+            .surface => |v| v.rt_surface.surface.framePushed(),
         }
     }
 
@@ -3119,10 +3124,33 @@ const Action = struct {
         const win = gobject.ext.newInstance(Window, .{
             .application = self,
             .@"quick-terminal" = true,
+            // See `Window.new`.
+            .@"accessible-role" = gtk.AccessibleRole.window,
         });
         assert(win.isQuickTerminal());
         initAndShowWindow(self, win, null, .none);
         return true;
+    }
+
+    pub fn toggleBackgroundOpacity(target: apprt.Target) bool {
+        switch (target) {
+            .app => {
+                log.warn("toggle_background_opacity to app is unexpected", .{});
+                return false;
+            },
+            .surface => |core| {
+                const surface = core.rt_surface.surface;
+                const window = ext.getAncestor(
+                    Window,
+                    surface.as(gtk.Widget),
+                ) orelse {
+                    log.warn("surface is not in a window, ignoring toggle_background_opacity", .{});
+                    return false;
+                };
+                window.toggleBackgroundOpacity();
+                return true;
+            },
+        }
     }
 
     pub fn toggleSplitZoom(target: apprt.Target) bool {

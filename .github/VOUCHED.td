@@ -30,6 +30,7 @@ a-lang
 aalhendi
 aaron-ang
 abdurrahmanski
+abhinavgautam01
 abudvytis
 adrum
 agoodkind
@@ -52,6 +53,7 @@ andrejdaskalov
 anhthang
 anmitalidev
 anthonyzhoon
+aohanhongzhi
 aprilnea
 arc-source-coder
 aredmondd
@@ -94,6 +96,7 @@ clemg
 clinta
 cmwetherell
 complexsplit
+craig-b
 crayxt
 craziestowl
 -creativision meatproxying
@@ -111,6 +114,7 @@ dariogriffo
 database64128
 dave92082
 davey-hughes
+davidbrochart
 davidhodge
 -davidpmclaughlin Refusing to follow AI policy and exhibit good faith behavior
 davidsanchez222
@@ -164,9 +168,11 @@ gagbo
 ghdtjdwn
 ghokun
 gmile
+goetzc
 gordonbondon
 -gotar No HITL
 gotenksin
+gourneau
 gpanders
 guilhermetk
 -guysoft LLM communication (likely automated)
@@ -190,6 +196,7 @@ ibaios
 icodesign
 -ifmael
 illiakrauchanka
+inv1x
 j-c-m
 j0hnm4r5
 jacobsandlund
@@ -202,8 +209,12 @@ jcollie
 jesusvazquez
 jglanz
 jguthmiller
+jin-eden
+-jischeng
 jmcgover
 jmr
+joariasl
+johnrichardrinehart
 johnslavik
 jordandm
 josephmart
@@ -231,6 +242,7 @@ konstantinhudyakov
 koranir
 korikhin
 kostich
+krios2146
 kristina8888
 kristofersoler
 kylesower
@@ -242,6 +254,7 @@ liby
 linustalacko
 locriani
 lonsagisawa
+lordversa
 lotheac
 louisunlimited
 luisnquin
@@ -270,12 +283,14 @@ minorcell
 misairuzame
 mischief
 mistertea
+-misterwanted holy meat proxy
 mitchellh
 miupa
 mjbommar
 mlabbe
 mohshami
 molechowski
+montmejat
 moonmao42
 moonward
 -morgengeluk Appears to be using AI inappropriately even after it was requested they abide by the AI policy (there is clear evidence of the person-in-the-loop not attempting to clean up AI generated text, and their AI disclosure itself reads like AI-generated text and shows no signs of remorse or intent to improve).
@@ -289,6 +304,7 @@ nagato-yuzuru
 natesmyth
 neo773
 neobrain
+neomantra
 neoto
 neurosnap
 nicholas-ochoa
@@ -300,11 +316,13 @@ nmggithub
 noib3
 nolinmcfarland
 nouritsu
+nurpax
 nwehg
 ocean6954
 ollieatkinson
 ollioddi
 olrtg
+orion0616
 oshdubh
 otomn
 paaloeye
@@ -351,6 +369,7 @@ rmengelbrecht
 rmunn
 robmorgan
 rockorager
+roggerfabri
 romen
 ronijacobson
 rpfaeffle
@@ -372,6 +391,7 @@ silveirapf
 simonbcn
 slowdub
 slsrepo
+sm010422
 stepankandrushin
 steven-tk
 sunshine-syz
@@ -383,6 +403,7 @@ tasselx
 tbrundige
 tdgroot
 tdslot
+teddytennant
 thapakrish
 thirstycrow
 -thomas-trijindev No human in the loop
@@ -390,6 +411,7 @@ thomasfedb
 thoutbeckers
 ticclick
 tnagatomi
+tomups
 tonypapousek
 toppk
 tothedarktowercame
@@ -424,6 +446,7 @@ yinxiangshi
 zenangst
 zenyr
 zeshi09
+zingzy
 zlitus
 -zorzysty Meatproxying
 zubb
