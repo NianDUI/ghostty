@@ -54,7 +54,11 @@ final class ZmodemBridge {
     private var lastProgressBucket = -1        // 上次报告的 256KB 桶号
     private var drainWork: DispatchWorkItem?   // 收尾静默判定的延时撤截流(仅主线程访问)
 
-    init(surface: Ghostty.SurfaceView) {
+    private let useWindowSheet: Bool
+    private var chooser: NSOpenPanel?
+
+    init(surface: Ghostty.SurfaceView, useWindowSheet: Bool = false) {
+        self.useWindowSheet = useWindowSheet
         self.surface = surface
     }
 
@@ -106,6 +110,9 @@ final class ZmodemBridge {
 
     /// 会话关闭：若正在传输/收尾则取消远端 + 杀子进程 + 恢复渲染。
     func teardown() {
+        let panel = chooser
+        chooser = nil
+        panel?.cancel(nil)
         drainWork?.cancel()
         lock.lock()
         let proc = process
@@ -123,6 +130,9 @@ final class ZmodemBridge {
 
     /// 用户 Esc 取消进行中的传输：发 ZMODEM 取消 + 杀 rz/sz + 恢复渲染 + 回车要新提示符 + 提示。
     func cancel() {
+        let panel = chooser
+        chooser = nil
+        panel?.cancel(nil)
         drainWork?.cancel()
         lock.lock()
         let proc = process
@@ -155,28 +165,43 @@ final class ZmodemBridge {
 
         surface.xghosttySetOutputDiverted(true)   // 截流：传输期屏幕冻结干净
 
-        var fileArgs: [String] = []
-        let downloadsDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Downloads", isDirectory: true)
-        var label: String
+        let downloads = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        if direction == .download && !useWindowSheet {
+            try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+            launch(bin, direction: direction, urls: [downloads])
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = direction == .upload
+        panel.canChooseDirectories = direction == .download
+        panel.allowsMultipleSelection = direction == .upload
+        panel.canCreateDirectories = direction == .download
+        panel.prompt = direction == .upload ? "上传" : "下载"
+        panel.message = direction == .upload ? "选择要上传到远端当前目录的文件" : "选择保存下载文件的目录"
+        if direction == .download { panel.directoryURL = downloads }
+        guard useWindowSheet else {
+            guard panel.runModal() == .OK, !panel.urls.isEmpty else { cancel(); return }
+            launch(bin, direction: direction, urls: panel.urls)
+            return
+        }
+        guard let window = surface.window, window.attachedSheet == nil else { cancel(); return }
+        chooser = panel
+        panel.beginSheetModal(for: window) { [weak self, weak panel] result in
+            guard let self, let panel, self.chooser === panel else { return }
+            self.chooser = nil
+            guard result == .OK, !panel.urls.isEmpty else { self.cancel(); return }
+            self.launch(bin, direction: direction, urls: panel.urls)
+        }
+    }
+
+    private func launch(_ bin: String, direction: Direction, urls: [URL]) {
+        guard let surface, let first = urls.first else { cancel(); return }
+        let fileArgs = urls.map(\.path)
+        let label: String
         if direction == .upload {
-            let panel = NSOpenPanel()
-            panel.canChooseFiles = true
-            panel.canChooseDirectories = false
-            panel.allowsMultipleSelection = true
-            panel.prompt = "上传"
-            panel.message = "选择要上传到远端当前目录的文件"
-            guard panel.runModal() == .OK, !panel.urls.isEmpty else {
-                surface.xghosttySetOutputDiverted(false)
-                cancelRemote(); resetToScanning(); onActivity(.finished("已取消上传")); return
-            }
-            fileArgs = panel.urls.map { $0.path }
-            label = fileArgs.count == 1
-                ? (fileArgs[0] as NSString).lastPathComponent
-                : "\(fileArgs.count) 个文件"
+            label = urls.count == 1 ? first.lastPathComponent : "\(urls.count) 个文件"
         } else {
-            try? FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
-            label = "接收文件 → ~/Downloads"
+            label = "接收文件 → " + first.lastPathComponent
         }
 
         // 开 pty：master(父读写) + slave(子 stdin/stdout)。slave 预置 raw 模式防回显/行处理。
@@ -189,8 +214,13 @@ final class ZmodemBridge {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: bin)
         // rz: -y 覆盖同名 / -b 二进制；sz: -b 二进制 / -e 转义控制字符。
-        proc.arguments = direction == .download ? ["-y", "-b"] : (["-b", "-e"] + fileArgs)
-        if direction == .download { proc.currentDirectoryURL = downloadsDir }
+        if direction == .download {
+            // JumpServer downloads must not overwrite an existing local file.
+            proc.arguments = useWindowSheet ? ["-E", "-b"] : ["-y", "-b"]
+            proc.currentDirectoryURL = first
+        } else {
+            proc.arguments = ["-b", "-e"] + fileArgs
+        }
         let slaveHandle = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
         proc.standardInput = slaveHandle
         proc.standardOutput = slaveHandle
@@ -205,7 +235,7 @@ final class ZmodemBridge {
         } catch {
             close(master); close(slave)
             surface.xghosttySetOutputDiverted(false)
-            cancelRemote(); resetToScanning(); onActivity(.finished("启动 \(toolName) 失败")); return
+            cancelRemote(); resetToScanning(); onActivity(.finished("启动 \((bin as NSString).lastPathComponent) 失败")); return
         }
         close(slave)   // 父进程关 slave；子进程持自己的 dup → 子退出时 master 收到 EOF。
 

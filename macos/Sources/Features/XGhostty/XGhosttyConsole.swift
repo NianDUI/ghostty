@@ -79,6 +79,7 @@ private struct SessionTreeActions {
     var onDrop: (UUID, SessionNode, DropPosition) -> Void   // 拖拽：把 dragged 移到 target 的前/后/内
     var onSettings: () -> Void                    // 打开座舱设置
     var onCredentials: () -> Void                 // 打开密码库
+    var onJumpServer: () -> Void
     var onJumpHosts: () -> Void                   // 打开跳板机管理
     var onWorkspaces: () -> Void                  // 打开工作区管理
     var onImport: (ImportSource) -> Void          // 从 WindTerm / XShell 导入会话
@@ -91,7 +92,7 @@ private struct SessionTreeActions {
 }
 
 /// 序号宽度跟随同组会话总数：1–9 个显示 1、2；达到两位数后显示 01、02；以此类推。
-private func formattedSessionNumber(_ index: Int, total: Int) -> String {
+func formattedSessionNumber(_ index: Int, total: Int) -> String {
     let width = String(max(total, 1)).count
     let value = String(index)
     return String(repeating: "0", count: max(0, width - value.count)) + value
@@ -145,44 +146,106 @@ private enum DropPosition { case before, after, into }
 
 /// 会话树行拖拽落点代理：按落点在行内的纵向位置判定 before/after/into，驱动插入线 / 移入高亮。
 private struct TreeDropDelegate: DropDelegate {
-    let target: SessionNode
+    let targetID: UUID
+    let acceptsChildren: Bool
+    let allowed: Bool
     let rowHeight: CGFloat
     @Binding var dragging: UUID?
     @Binding var dropTargetId: UUID?
     @Binding var dropPosition: DropPosition
-    let onDrop: (UUID, SessionNode, DropPosition) -> Void
+    let onDrop: (UUID, DropPosition) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool { allowed && dragging != nil && dragging != targetID }
 
     /// 上 30% = 之前；下 30% = 之后；中间 40% → 分组移入、会话视为之后。
     private func position(_ info: DropInfo) -> DropPosition {
         let y = info.location.y
         if y < rowHeight * 0.30 { return .before }
         if y > rowHeight * 0.70 { return .after }
-        return target.isGroup ? .into : .after
+        return acceptsChildren ? .into : .after
     }
 
     func dropEntered(info: DropInfo) {
-        dropTargetId = target.id
+        dropTargetId = targetID
         dropPosition = position(info)
     }
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        dropTargetId = target.id
+        dropTargetId = targetID
         dropPosition = position(info)
         return DropProposal(operation: .move)
     }
     func dropExited(info: DropInfo) {
-        if dropTargetId == target.id { dropTargetId = nil }
+        if dropTargetId == targetID { dropTargetId = nil }
     }
     func performDrop(info: DropInfo) -> Bool {
         let pos = position(info)
         defer { dragging = nil; dropTargetId = nil }
-        guard let dragging, dragging != target.id else { return false }
-        onDrop(dragging, target, pos)
+        guard allowed, let dragging, dragging != targetID else { return false }
+        onDrop(dragging, pos)
         return true
+    }
+}
+
+private struct SiteHeaderDrag: ViewModifier {
+    let delegate: TreeDropDelegate
+    let hint: DropPosition?
+    let enabled: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            content
+                .overlay(alignment: hint == .before ? .top : .bottom) {
+                    if hint != nil { Rectangle().fill(Color.accentColor).frame(height: 2) }
+                }
+                .onDrag {
+                    delegate.dragging = delegate.targetID
+                    return NSItemProvider(object: delegate.targetID.uuidString as NSString)
+                } preview: { Color.clear.frame(width: 1, height: 1) }
+                .onDrop(of: [.text], delegate: delegate)
+        } else {
+            content
+        }
     }
 }
 
 /// 单个会话 / 分组行。供树形与搜索结果复用。双击行为由调用方决定
 /// （分组→展开折叠，叶子→打开会话）；右键菜单做增删改。
+/// 本地会话和 JumpServer 共用行高、缩进、图标和选中样式。
+struct SessionTreeLabel: View {
+    let depth: Int
+    let displayTitle: String
+    let host: String?
+    let isGroup, isExpanded, isConnected, isSelected: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if depth > 0 { Spacer().frame(width: CGFloat(depth) * 14) }
+            if isGroup {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9)).foregroundStyle(.secondary)
+                    .frame(width: 14, height: 14).contentShape(Rectangle())
+                    .onTapGesture { toggle() }   // 点三角折叠/展开
+            } else {
+                Spacer().frame(width: 14)
+            }
+            Image(systemName: isGroup ? "folder.fill" : (isConnected ? "terminal.fill" : "terminal"))
+                .foregroundStyle(isConnected ? Color.green : Color.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(displayTitle).lineLimit(1)
+                if let host, !host.isEmpty {
+                    Text(host).lineLimit(1).font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4).padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 3)         // 填满整行 + 小圆角
+            .fill(isSelected ? Color.accentColor.opacity(0.30) : Color.clear))
+    }
+}
+
 private struct SessionRowView: View {
     let node: SessionNode
     let isOpen: Bool            // 有打开的 tab（含连接中/尸体）——驱动「切到已打开/关闭」菜单
@@ -200,30 +263,11 @@ private struct SessionRowView: View {
     private var batchMenu: Bool { isSelected && selectedCount > 1 }
 
     var body: some View {
-        HStack(spacing: 6) {
-            if depth > 0 { Spacer().frame(width: CGFloat(depth) * 14) }
-            if node.isGroup {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
-                    .frame(width: 14, height: 14).contentShape(Rectangle())
-                    .onTapGesture { actions.onToggleGroup(node.id) }   // 点三角折叠/展开
-            } else {
-                Spacer().frame(width: 14)
-            }
-            Image(systemName: node.isGroup ? "folder.fill" : (isConnected ? "terminal.fill" : "terminal"))
-                .foregroundStyle(isConnected ? Color.green : Color.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(displayTitle).lineLimit(1)
-                if showHost, let host = node.host, !host.isEmpty, host != node.displayName {
-                    Text(host).lineLimit(1).font(.system(size: 10)).foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 4).padding(.horizontal, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 3)         // 填满整行 + 小圆角
-            .fill(isSelected ? Color.accentColor.opacity(0.30) : Color.clear))
+        SessionTreeLabel(depth: depth, displayTitle: displayTitle,
+                         host: showHost && node.host != node.displayName ? node.host : nil,
+                         isGroup: node.isGroup, isExpanded: isExpanded,
+                         isConnected: isConnected, isSelected: isSelected,
+                         toggle: { actions.onToggleGroup(node.id) })
         .overlay(RoundedRectangle(cornerRadius: 3)           // 移入分组：整行边框
             .stroke(dropHint == .into ? Color.accentColor : Color.clear, lineWidth: 2))
         .overlay(alignment: .top) {                          // 插到之前：顶部插入线
@@ -301,13 +345,28 @@ private struct SessionRowView: View {
 
 /// 扁平可见行（节点 + 层级深度），驱动会话树的 ScrollView 渲染。
 private struct SessionTreeRow: Identifiable {
+    let parent: UUID?
     let node: SessionNode
     let depth: Int
     var id: UUID { node.id }
 }
 
+private enum SidebarRow {
+    case local(SessionTreeRow, Int)
+    case site(JumpSite, Int, UUID?, Int)
+
+    @MainActor var id: UUID {
+        switch self {
+        case .local(let row, _): return row.id
+        case .site(let site, _, _, _): return site.rowID
+        }
+    }
+}
+
 /// 左侧会话树。无搜索：递归 DisclosureGroup（双击分组展开/折叠）；有搜索：过滤树（全展开）。
 private struct SessionTreeView: View {
+    @ObservedObject private var jumpSession = JumpServerSession.shared
+    let jumpActions: JumpTreeActions
     let roots: [SessionNode]
     let openIds: Set<UUID>          // 有 tab（含连接中/尸体）——菜单用
     let connectedIds: Set<UUID>     // 登录成功——绿图标用
@@ -344,35 +403,13 @@ private struct SessionTreeView: View {
             ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(visibleRows) { row in
-                        SessionRowView(node: row.node,
-                                       isOpen: openIds.contains(row.node.id),
-                                       isConnected: connectedIds.contains(row.node.id),
-                                       isSelected: selectedIds.contains(row.node.id),
-                                       selectedCount: selectedIds.count,
-                                       showHost: !query.isEmpty, canPaste: canPaste,
-                                       depth: row.depth,
-                                       displayTitle: displayTitles.title(for: row.node),
-                                       isExpanded: expandedIds.contains(row.node.id),
-                                       dropHint: dropTargetId == row.node.id ? dropPosition : nil,
-                                       actions: actions)
-                            .id(row.node.id)   // 供 ScrollViewReader 定位
-                            .onDrag {
-                                dragging = row.node.id
-                                return NSItemProvider(object: row.node.id.uuidString as NSString)
-                            } preview: {
-                                // 透明 drag 预览：drop 后系统对 drag image 的淡出不可见 → 无尾影。
-                                // 拖拽过程的反馈完全靠落点插入线 / 移入蓝框（跟手显示）。
-                                Color.clear.frame(width: 1, height: 1)
-                            }
-                            .onDrop(of: [.text],
-                                    delegate: TreeDropDelegate(
-                                        target: row.node,
-                                        rowHeight: query.isEmpty ? 25 : 34,
-                                        dragging: $dragging,
-                                        dropTargetId: $dropTargetId,
-                                        dropPosition: $dropPosition,
-                                        onDrop: actions.onDrop))
+                    ForEach(sidebarRows, id: \.id) { item in
+                        switch item {
+                        case .site(let site, let slot, let parent, let depth):
+                            siteRow(site, slot: slot, parent: parent, depth: depth)
+                        case .local(let row, let index):
+                            localRow(row, index: index)
+                        }
                     }
                 }
                 .padding(.horizontal, 6).padding(.vertical, 4)
@@ -417,6 +454,11 @@ private struct SessionTreeView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("密码库")
+                Button { actions.onJumpServer() } label: {
+                    Image(systemName: "server.rack")
+                }
+                .buttonStyle(.borderless)
+                .help("JumpServer 授权资产")
                 Button { actions.onJumpHosts() } label: {
                     Image(systemName: "arrow.triangle.branch")
                 }
@@ -438,28 +480,91 @@ private struct SessionTreeView: View {
     }
 
     /// 当前可见行（扁平 + 层级）：无搜索按 expandedIds 折叠，有搜索过滤树并全展开。
-    private var visibleRows: [SessionTreeRow] {
-        if query.isEmpty {
-            return Self.flatten(roots, depth: 0, expanded: expandedIds, sortByName: sortByName)
-        } else {
-            return Self.flatten(filtered(roots), depth: 0, expanded: nil, sortByName: sortByName)
+    private var sidebarRows: [SidebarRow] {
+        var groups = Set<UUID>()
+        func collectGroups(_ nodes: [SessionNode]) {
+            for node in nodes {
+                if let children = node.children {
+                    groups.insert(node.id)
+                    collectGroups(children)
+                }
+            }
+        }
+        // Search all sites even when a containing local folder is collapsed or filtered out.
+        if query.isEmpty && !jumpSession.sites.isEmpty { collectGroups(roots) }
+        let sites = Dictionary(grouping: jumpSession.sites) { jumpSession.parent(of: $0, groups: groups) }
+        var result: [SidebarRow] = []
+        func appendRows(_ nodes: [SessionNode], parent: UUID?, depth: Int) {
+            let ordered = sortByName
+                ? nodes.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+                : nodes
+            let slots = Dictionary(grouping: sites[parent] ?? []) { jumpSession.slot($0, roots: nodes.count) }
+            for index in 0...ordered.count {
+                for site in slots[index] ?? [] { result.append(.site(site, index, parent, depth)) }
+                guard index < ordered.count else { break }
+                let node = ordered[index]
+                result.append(.local(SessionTreeRow(parent: parent, node: node, depth: depth), index))
+                if let children = node.children, !query.isEmpty || expandedIds.contains(node.id) {
+                    appendRows(children, parent: node.id, depth: depth + 1)
+                }
+            }
+        }
+        appendRows(query.isEmpty ? roots : filtered(roots), parent: nil, depth: 0)
+        return result
+    }
+
+    private var draggedSite: JumpSite? {
+        jumpSession.sites.first { $0.rowID == dragging }
+    }
+
+    private func siteRow(_ site: JumpSite, slot: Int, parent: UUID?, depth: Int) -> some View {
+        let delegate = TreeDropDelegate(
+            targetID: site.rowID, acceptsChildren: false, allowed: draggedSite != nil,
+            rowHeight: 25, dragging: $dragging, dropTargetId: $dropTargetId, dropPosition: $dropPosition
+        ) { id, pos in
+            guard let source = jumpSession.sites.first(where: { $0.rowID == id }) else { return }
+            jumpSession.place(source, at: slot, parent: parent, relativeTo: site, after: pos == .after)
+        }
+        let modifier = SiteHeaderDrag(delegate: delegate, hint: dropTargetId == site.rowID ? dropPosition : nil,
+                                      enabled: query.isEmpty)
+        return JumpSiteTree(headerModifier: modifier, site: site, query: query, actions: jumpActions,
+                            depth: depth, below: parent != nil || slot > 0) {
+            jumpSession.place(site, at: parent != nil || slot > 0 ? 0 : Int.max)
         }
     }
 
-    private static func flatten(_ nodes: [SessionNode], depth: Int,
-                                expanded: Set<UUID>?, sortByName: Bool) -> [SessionTreeRow] {
-        // 按名称排序仅影响展示层（不动存储顺序）：分组在前、组内/会话按名称；关则按存储（拖拽）顺序。
-        let ordered = sortByName
-            ? nodes.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
-            : nodes
-        var out: [SessionTreeRow] = []
-        for n in ordered {
-            out.append(SessionTreeRow(node: n, depth: depth))
-            if let c = n.children, expanded == nil || expanded!.contains(n.id) {
-                out += flatten(c, depth: depth + 1, expanded: expanded, sortByName: sortByName)
+    private func localRow(_ row: SessionTreeRow, index: Int) -> some View {
+        let delegate = TreeDropDelegate(
+            targetID: row.id, acceptsChildren: row.node.isGroup,
+            allowed: draggedSite == nil || query.isEmpty,
+            rowHeight: query.isEmpty ? 25 : 34, dragging: $dragging,
+            dropTargetId: $dropTargetId, dropPosition: $dropPosition
+        ) { id, pos in
+            if let site = jumpSession.sites.first(where: { $0.rowID == id }) {
+                guard query.isEmpty else { return }
+                if pos == .into, row.node.isGroup {
+                    jumpSession.place(site, at: 0, parent: row.id)
+                    if !expandedIds.contains(row.id) { actions.onToggleGroup(row.id) }
+                } else {
+                    jumpSession.place(site, at: index + (pos == .after ? 1 : 0),
+                                      parent: row.parent, after: pos == .after)
+                }
+            } else {
+                actions.onDrop(id, row.node, pos)
             }
         }
-        return out
+        return SessionRowView(node: row.node, isOpen: openIds.contains(row.id),
+                              isConnected: connectedIds.contains(row.id), isSelected: selectedIds.contains(row.id),
+                              selectedCount: selectedIds.count, showHost: !query.isEmpty, canPaste: canPaste,
+                              depth: row.depth, displayTitle: displayTitles.title(for: row.node),
+                              isExpanded: expandedIds.contains(row.id),
+                              dropHint: dropTargetId == row.id ? dropPosition : nil, actions: actions)
+            .id(row.id)
+            .onDrag {
+                dragging = row.id
+                return NSItemProvider(object: row.id.uuidString as NSString)
+            } preview: { Color.clear.frame(width: 1, height: 1) }
+            .onDrop(of: [.text], delegate: delegate)
     }
 
     /// 过滤树：保留匹配叶子 + 其祖先分组；分组名命中则整组保留。
@@ -486,7 +591,7 @@ private struct SessionTreeView: View {
 private struct SessionTabBar: View {
     // 命名为 TabState 而非 State：避免嵌套 enum 遮蔽 SwiftUI 的 @State 属性包装器。
     enum TabState: Equatable { case connecting, connected, exited }
-    struct Tab: Identifiable, Equatable { let id: UUID; let name: String; let state: TabState }
+    struct Tab: Identifiable, Equatable { let id: UUID; let name: String; let state: TabState; let transferStatus: String? }
     let tabs: [Tab]
     let currentId: UUID?
     var onSelect: (UUID) -> Void
@@ -549,6 +654,7 @@ private struct SessionTabBar: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .help(tab.transferStatus.map { tab.name + "\n" + $0 } ?? tab.name)
 
                             // 顶层：关闭 ✕（独立 Button，命中区放大，盖在 select 之上才点得到）。
                             Button { onClose(tab.id) } label: {
@@ -781,6 +887,10 @@ private enum TabTransport { case ssh, sftp }
 /// 一个打开的标签。nodeId 关联会话树节点（nil = tab 栏空白双击的临时本地 shell）。
 /// 用独立 tabId 索引（而非 node.id），以支持同一会话/多个本地 shell 同时多开。
 private final class OpenTab {
+    var jumpReference: JumpReference?
+    var jumpSummary: String?
+    var jumpTransferStatus: String?
+    var isJumpServer: Bool { jumpReference != nil }
     let tabId: UUID
     let nodeId: UUID?
     var title: String
@@ -965,7 +1075,10 @@ class XGhosttyConsoleController: NSWindowController {
     /// 会话/分组复制粘贴的剪贴板（深拷贝快照；粘贴时再换新 id）。支持批量。
     private var clipboard: [SessionNode] = []
     /// 会话树当前多选集合（普通单击单选、⌘单击多选、⇧范围选；批量复制/删除、⌘⌫）。
-    private var selectedIds: Set<UUID> = []
+    private var selectedJumpTargets = Set<JumpTarget>()
+    private var selectedIds: Set<UUID> = [] {
+        didSet { if !selectedIds.isEmpty { selectedJumpTargets.removeAll() } }
+    }
     /// ⇧范围选的锚点（上一次单选/⌘选的位置）。
     private var selectionAnchor: UUID?
     /// 方向键导航后要滚到可视区的行（每次 selectOnly 更新；SessionTreeView 的 onChange 只在值变化时滚）。
@@ -1179,6 +1292,7 @@ class XGhosttyConsoleController: NSWindowController {
 
     private func makeTreeView() -> SessionTreeView {
         SessionTreeView(
+            jumpActions: jumpTreeActions,
             roots: store.roots,
             openIds: Set(tabs.values.compactMap { $0.nodeId }),
             connectedIds: Set(tabs.values.filter { $0.connected && !$0.exited }.compactMap { $0.nodeId }),
@@ -1217,6 +1331,7 @@ class XGhosttyConsoleController: NSWindowController {
                     self?.handleDrop(dragged: dragged, onto: target, position: pos) },
                 onSettings: { [weak self] in self?.presentSettings() },
                 onCredentials: { [weak self] in self?.presentCredentials() },
+                onJumpServer: { [weak self] in self?.presentJumpServer() },
                 onJumpHosts: { [weak self] in self?.presentJumpHosts() },
                 onWorkspaces: { [weak self] in self?.presentWorkspaces() },
                 onImport: { [weak self] source in self?.presentImport(source) },
@@ -1282,6 +1397,7 @@ class XGhosttyConsoleController: NSWindowController {
     }
 
     private func collapseAllGroups() {
+        for site in jumpServerSession.sites { site.collapseAll() }
         expandedGroups = []
         refreshTree()
         scheduleSaveLayout()
@@ -1294,6 +1410,7 @@ class XGhosttyConsoleController: NSWindowController {
         if expanded {
             expandedGroups.formUnion(allGroupIds([node]))            // 含自身，才看得到子组
         } else {
+            collapseSites(in: node)
             expandedGroups.subtract(allGroupIds(node.children ?? []))  // 仅后代，本组保持展开
         }
         refreshTree()
@@ -1349,6 +1466,7 @@ class XGhosttyConsoleController: NSWindowController {
             expandedGroups.remove(id)
             // 设置「折叠时同时折叠子分组」（默认开启，nil 视为开）→ 连同后代子组一起收起。
             if layoutStore.layout.collapseDescendants != false, let node = store.find(id) {
+                collapseSites(in: node)
                 expandedGroups.subtract(allGroupIds(node.children ?? []))
             }
         } else {
@@ -1356,6 +1474,13 @@ class XGhosttyConsoleController: NSWindowController {
         }
         refreshTree()
         scheduleSaveLayout()   // 展开态变化 → 持久化
+    }
+
+    private func collapseSites(in node: SessionNode) {
+        let groups = Set(allGroupIds([node]))
+        for site in jumpServerSession.sites where jumpServerSession.parent(of: site, groups: groups) != nil {
+            site.setShown(false)
+        }
     }
 
     private func allGroupIds(_ nodes: [SessionNode]) -> [UUID] {
@@ -1380,7 +1505,7 @@ class XGhosttyConsoleController: NSWindowController {
         let bars = tabOrder.compactMap { id -> SessionTabBar.Tab? in
             guard let t = tabs[id] else { return nil }
             let state: SessionTabBar.TabState = t.exited ? .exited : (t.connected ? .connected : .connecting)
-            return SessionTabBar.Tab(id: id, name: t.title, state: state)
+            return SessionTabBar.Tab(id: id, name: t.title, state: state, transferStatus: t.jumpTransferStatus)
         }
         return SessionTabBar(
             tabs: bars,
@@ -1392,7 +1517,7 @@ class XGhosttyConsoleController: NSWindowController {
     }
 
     /// 终端标题拖动重排：按新顺序重置 tabOrder（过滤已不存在的 id，补回拖拽期间新开的 tab），刷新标题栏。
-    /// 顺序在 windowWillClose 时随 currentOpenSessionIds 持久化，「恢复上次会话」保序。
+    /// 顺序在 windowWillClose 时随 currentEntries 持久化，「恢复上次会话」保序。
     private func reorderTabs(_ newOrder: [UUID]) {
         let valid = newOrder.filter { tabs[$0] != nil }
         let missing = tabOrder.filter { !valid.contains($0) }
@@ -1771,8 +1896,8 @@ class XGhosttyConsoleController: NSWindowController {
     /// 打开工作区管理 sheet（左下 ▦）。
     @objc private func presentWorkspaces() {
         let view = WorkspaceLibraryView(
-            currentSessionCount: currentOpenSessionIds().count,
-            onOpen: { [weak self] w in self?.openWorkspace(w) },
+            currentSessionCount: currentEntries().count,
+            onOpen: { [weak self] w in self?.openEntries(w.orderedEntries) },
             onSaveCurrent: { [weak self] name in self?.saveCurrentWorkspace(name: name) },
             onClose: { [weak self] in self?.dismissEditor() })
         let sheet = makeThemedSheet(view)
@@ -1780,34 +1905,221 @@ class XGhosttyConsoleController: NSWindowController {
         window?.beginSheet(sheet)
     }
 
-    /// 当前打开的会话节点 id（按 tab 顺序，只含有 nodeId 的会话；临时本地 shell 不计）。
-    private func currentOpenSessionIds() -> [UUID] {
-        tabOrder.compactMap { tabs[$0]?.nodeId }
-    }
-
-    /// 把当前打开的会话集存为新工作区。
-    private func saveCurrentWorkspace(name: String) {
-        WorkspaceStore.shared.add(Workspace(name: name, sessionIds: currentOpenSessionIds()))
-    }
-
-    /// 打开工作区：按存的顺序逐个 openSession（已删节点跳过；追加到现有 tab，不关已开的）。
-    private func openWorkspace(_ w: Workspace) {
-        for sid in w.sessionIds {
-            if let node = store.find(sid), !node.isGroup { openSession(node) }
+    private func currentEntries() -> [WorkspaceEntry] {
+        tabOrder.compactMap { id in
+            guard let tab = tabs[id] else { return nil }
+            if let ref = tab.jumpReference { return .jump(ref) }
+            guard let node = tab.nodeId else { return .shell }
+            return tab.isSFTP ? .sftp(node) : .session(node)
         }
     }
 
-    /// 启动时决定开哪些会话：首个窗口 + 「恢复上次会话」开 + 有记录 → 恢复那组；
-    /// 没恢复到任何会话（开关关 / 无记录 / 节点已删）→ 兜底开第一个，避免空白。
+    private func saveCurrentWorkspace(name: String) {
+        WorkspaceStore.shared.add(Workspace(name: name, entries: currentEntries()))
+    }
+
+    private var startedForJumpServer = false
+
     private func restoreOrOpenInitialSession() {
+        // A site-specific launch must not connect unrelated saved hosts or replace their startup layout.
         if XGhosttyConsoleController.all.isEmpty,
-           layoutStore.layout.restoreLastSession == true,
-           let last = layoutStore.layout.lastSessionIds, !last.isEmpty {
-            for sid in last {
-                if let node = store.find(sid), !node.isGroup { openSession(node) }
+           let address = ProcessInfo.processInfo.environment["XGHOSTTY_JUMPSERVER_SITE"],
+           let site = try? jumpServerSession.add(address) {
+            startedForJumpServer = true
+            Task { @MainActor [weak self] in
+                await site.resume()
+                if site.profile == nil, !site.signingIn, !site.canRetryRestore { self?.presentJumpServer(site) }
+            }
+            return
+        }
+        let layout = layoutStore.layout
+        let entries = layout.lastEntries ?? (layout.lastSessionIds ?? []).map(WorkspaceEntry.session)
+        if XGhosttyConsoleController.all.isEmpty, layout.restoreLastSession == true, !entries.isEmpty {
+            openEntries(entries, initial: true)
+        } else if let first = store.allHosts.first { openSession(first) }
+    }
+
+    private let jumpServerSession = JumpServerSession.shared
+    private var opening: Task<Void, Never>?
+    private var loginContinuation: CheckedContinuation<Void, Never>?
+
+    private func presentJumpServer(_ site: JumpSite? = nil) {
+        guard editorSheet == nil, let window else { return }
+        let view = JumpServerView(session: jumpServerSession, requiredSite: site, onClose: { [weak self] in
+            self?.dismissEditor()
+        })
+        let sheet = makeThemedSheet(view)
+        editorSheet = sheet
+        window.beginSheet(sheet) { [weak self] _ in self?.finishLogin() }
+    }
+
+    private func finishLogin() {
+        let continuation = loginContinuation
+        loginContinuation = nil
+        continuation?.resume()
+    }
+
+    private var jumpTreeActions: JumpTreeActions {
+        JumpTreeActions(sortByName: layoutStore.layout.sortByName == true,
+                        numberSessions: layoutStore.layout.numberSessionsInGroups == true,
+                        collapseDescendants: layoutStore.layout.collapseDescendants != false,
+                        login: { [weak self] site in self?.presentJumpServer(site) },
+                        selection: selectedJumpTargets,
+                        select: { [weak self] targets in
+            guard let self else { return }
+            self.selectedJumpTargets = targets
+            if !targets.isEmpty {
+                self.selectedIds.removeAll()
+                self.selectionAnchor = nil
+            }
+            self.refreshTree()
+        }, open: { [weak self] targets, choose in
+            guard let self else { return }
+            self.openEntries(targets.map { .jump(JumpReference(target: $0, account: "", service: "ssh")) },
+                             choose: choose, batchTargets: targets.count > 1 ? targets : [])
+        }, focus: { [weak self] target in
+            guard let self, let id = self.tabOrder.first(where: {
+                self.tabs[$0]?.jumpReference?.target == target && self.tabs[$0]?.exited == false
+            }) else { return }
+            self.select(id)
+        }, opened: Set(tabs.values.filter { !$0.exited }.compactMap { $0.jumpReference?.target }),
+           connected: Set(tabs.values.filter { $0.connected && !$0.exited }.compactMap { $0.jumpReference?.target }))
+    }
+
+    private func pickJumpAccount(_ asset: JumpSite.Asset, accounts: [JumpServerClient.Account],
+                                 saved: String?, targets: [JumpTarget], mode: JumpAccountMode) -> String? {
+        let alert = NSAlert()
+        alert.messageText = "选择 \(asset.name) 的 SSH 账号"
+        let menu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 28))
+        for (index, account) in accounts.enumerated() {
+            menu.menu?.addItem(withTitle: "\(account.name ?? "") · \(account.username ?? account.alias ?? "")",
+                               action: nil, keyEquivalent: "")
+            if index == 0 { menu.selectItem(at: 0) }
+        }
+        if let saved {
+            if let index = accounts.firstIndex(where: { $0.id == saved }) {
+                menu.selectItem(at: index)
+            } else {
+                alert.informativeText = "原账号已不可用，请重新选择。"
             }
         }
-        if tabOrder.isEmpty, let first = store.allHosts.first { openSession(first) }
+        if targets.isEmpty {
+            if mode == .temporary { alert.informativeText = "仅本次连接使用，不更改双击时的默认账号。" }
+            alert.accessoryView = menu
+        } else {
+            alert.messageText = "选择批量连接账号（\(targets.count) 台）"
+            alert.informativeText = "从「\(asset.name)」选择一次账号。其他资产按用户名匹配，未授权或无法区分的账号将跳过。"
+            let list = NSTextView()
+            list.isEditable = false
+            list.string = targets.map { target in
+                let site = jumpServerSession.sites.first { $0.id == target.site }
+                let item = site?.asset(target.asset)
+                let org = site?.organizations.first { $0.id == target.org }?.name ?? target.org ?? "当前组织"
+                return "\(site?.label ?? target.site) · \(org) · \(item?.name ?? target.asset) \(item?.address ?? "")"
+            }.joined(separator: "\n")
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = true
+            scroll.documentView = list
+            let stack = NSStackView(views: [menu, scroll])
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.frame = NSRect(x: 0, y: 0, width: 440, height: 170)
+            scroll.widthAnchor.constraint(equalToConstant: 440).isActive = true
+            scroll.heightAnchor.constraint(equalToConstant: 130).isActive = true
+            list.frame.size = NSSize(width: 440, height: 130)
+            list.isVerticallyResizable = true
+            list.autoresizingMask = [.width]
+            list.textContainer?.widthTracksTextView = true
+            alert.accessoryView = stack
+        }
+        alert.addButton(withTitle: "连接")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn, accounts.indices.contains(menu.indexOfSelectedItem) else { return nil }
+        return accounts[menu.indexOfSelectedItem].id
+    }
+
+    // Serial opening preserves order across login sheets, ordinary shells and network requests.
+    private func openEntries(_ entries: [WorkspaceEntry], choose: JumpAccountMode = .automatic, initial: Bool = false,
+                             after: UUID? = nil, replace: Bool = false, batchTargets: [JumpTarget] = []) {
+        guard opening == nil else { NSSound.beep(); return }
+        opening = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.opening = nil }
+            let batch = batchTargets.isEmpty ? nil : JumpBatchAccount()
+            var attempted = Set<String>()
+            var errors: [String] = []
+            for entry in entries {
+                if Task.isCancelled { return }
+                switch entry {
+                case .shell:
+                    self.openTab(node: nil)
+                case .session(let id), .sftp(let id):
+                    guard let node = self.store.find(id), !node.isGroup else { continue }
+                    if case .sftp = entry { self.openTab(node: node, transport: .sftp) } else { self.openSession(node) }
+                case .jump(let ref):
+                    guard ref.service == "ssh", let site = self.jumpServerSession.sites.first(where: {
+                        $0.id == ref.target.site
+                    }) else {
+                        errors.append("\(ref.target.site) 未配置或协议不支持")
+                        continue
+                    }
+                    if attempted.insert(site.id).inserted {
+                        await site.resume()
+                        if let client = site.client, let user = site.profile?.id {
+                            do {
+                                let identity = try await client.profile()
+                                if site.client === client && identity.id != user { site.logout() }
+                            } catch JumpSessionExpired.loginRequired {
+                                if site.client === client { site.logout() }
+                            } catch {
+                                // Per-asset validation below reports temporary failures without clearing the login.
+                            }
+                        }
+                        if site.profile == nil, !site.signingIn, !site.canRetryRestore,
+                           self.editorSheet == nil, self.window != nil, !Task.isCancelled {
+                            await withCheckedContinuation { continuation in
+                                self.loginContinuation = continuation
+                                self.presentJumpServer(site)
+                            }
+                        }
+                    }
+                    guard !Task.isCancelled else { return }
+                    do {
+                        let assetName = site.asset(ref.target.asset)?.name ?? ref.target.asset
+                        let approval = JumpServerApproval(parent: self.window, target: "\(site.label) · \(assetName)")
+                        defer { approval.finish() }
+                        let connection = try await site.connect(
+                            ref.target, account: ref.account.isEmpty ? nil : ref.account,
+                            choose: choose, batch: batch, prompt: approval.answer
+                        ) { asset, accounts, saved in
+                            self.pickJumpAccount(asset, accounts: accounts, saved: saved, targets: batchTargets, mode: choose)
+                        }
+                        guard !approval.cancelled else { continue }
+                        try Task.checkCancellation()
+                        if let after, self.tabs[after] == nil { return }
+                        let node = SessionNode(name: connection.title, host: connection.ticket.endpoint.host)
+                        guard self.openTab(node: node, jump: connection, insertAfter: after) != nil else {
+                            throw JumpServerError(message: "无法创建 SSH 标签页或准备临时凭证。")
+                        }
+                        if replace, let after { self.closeTab(after) }
+                    } catch is CancellationError {
+                        if batch?.cancelled == true { return }
+                        continue
+                    } catch {
+                        let name = site.asset(ref.target.asset)?.name ?? ref.target.asset
+                        errors.append("\(site.label) · \(name) · \(JumpServerError.describe(error))")
+                    }
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if initial && self.tabOrder.isEmpty { self.openTab(node: nil) }
+            if !errors.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = "\(errors.count) 个会话未能打开"
+                alert.informativeText = errors.prefix(8).joined(separator: "\n")
+                alert.runModal()
+            }
+        }
     }
 
     /// 打开跳板机管理 sheet（左下分叉图标）。
@@ -1982,6 +2294,7 @@ class XGhosttyConsoleController: NSWindowController {
     /// - remoteInitial: 连上后发给（远端/本地）shell 的初始输入（如复制 ssh 会话后 cd 远端目录）。
     @discardableResult
     private func openTab(node: SessionNode?,
+                         jump: JumpConnection? = nil,
                          workingDirectory: String? = nil,
                          transport: TabTransport = .ssh,
                          insertAfter: UUID? = nil) -> UUID? {
@@ -1991,7 +2304,23 @@ class XGhosttyConsoleController: NSWindowController {
             let title: String
             var expectPassword: String?   // 供 expect 兜底武装（仅密码会话、开关开时用）
             var trzszWrapped = false      // 本会话是否用 trzsz 包裹（包裹则不再单独武装 ZmodemBridge）
-            if let node {
+            var jumpFallback = false
+            var jumpTransferStatus: String?
+            if let node, let jump {
+                let ticket = jump.ticket
+                guard let askpass = XGhosttyAskpass.prepare(password: ticket.token.value) else { return nil }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: askpass.cleanup)
+                cfg.environmentVariables = SessionCommandBuilder.baseEnv.merging(askpass.environment) { _, new in new }
+                let launch = jump.launch(trzszPath: Self.trzszPath(),
+                                         trzsz: layoutStore.layout.trzszEnabled == true,
+                                         zmodem: layoutStore.layout.zmodemEnabled == true)
+                trzszWrapped = launch.wrapped
+                jumpFallback = launch.fallback
+                jumpTransferStatus = launch.status
+                cfg.command = launch.command
+                cfg.waitAfterCommand = true
+                title = node.name
+            } else if let node {
                 // 解析有效认证（会话级密钥 > 引用凭据[密钥/密码] > 内联密码）。
                 // 密钥凭据的私钥路径并入 effective.identityFile，让命令构造器走 `ssh -i`。
                 let auth = resolveAuth(for: node)
@@ -2130,6 +2459,9 @@ class XGhosttyConsoleController: NSWindowController {
             let tab = OpenTab(tabId: tabId, nodeId: node?.id, title: title,
                               transport: node == nil ? .ssh : transport,
                               surface: sv, scroll: scroll)
+            tab.jumpReference = jump?.reference
+            tab.jumpSummary = jump?.summary
+            tab.jumpTransferStatus = jumpTransferStatus
             // 子进程退出（在终端里 exit / ssh 断开）→ 自动关闭该 tab。
             tab.exitCancellable = sv.$childExitedMessage
                 .compactMap { $0 }
@@ -2141,9 +2473,9 @@ class XGhosttyConsoleController: NSWindowController {
             // （OSC7，精确卡在登录成功——bootstrap 登录瞬间会 emit 一次），认证阶段保持灰。
             if node == nil || (node?.isLocalShell ?? true) {
                 tab.connected = true
-            } else if transport == .sftp {
+            } else if transport == .sftp || jump != nil {
                 // sftp 不发 OSC7，靠扫描输出里首个 `sftp>` 提示符判定登录成功（经分发器，与日志/expect 并存）。
-                let watcher = SFTPReadyWatcher { [weak self, weak tab] in
+                let watcher = SFTPReadyWatcher(marker: jump == nil ? "sftp>" : JumpConnection.readyMarker) { [weak self, weak tab] in
                     guard let tab, let watcher = tab.sftpWatcher else { return }
                     tab.connected = true
                     tab.surface.xghosttyRemoveOutputSink(key: watcher)   // 已就绪，撤探测订阅
@@ -2184,7 +2516,7 @@ class XGhosttyConsoleController: NSWindowController {
                 tabOrder.append(tabId)
             }
             // 会话日志：仅对远端（ssh）会话挂输出落盘（本地 shell 不记）；开关在座舱设置，默认关。
-            if let node, !node.isLocalShell {
+            if let node, !node.isLocalShell, jump?.logEnabled != false {
                 SessionLogStore.shared.start(tabId: tabId, title: title, surface: sv)
             }
             // expect 自动登录兜底（opt-in，默认关）：仅密码会话武装。askpass 生效则终端无 password:
@@ -2202,8 +2534,9 @@ class XGhosttyConsoleController: NSWindowController {
             let zmodemFallbackOn = isLocalShellTab
                 ? (layoutStore.layout.localShellTransferEnabled == true)
                 : (transport == .ssh && layoutStore.layout.zmodemEnabled == true)
-            if zmodemFallbackOn, !trzszWrapped {
-                let bridge = ZmodemBridge(surface: sv)
+            // JumpServer delegates rz/sz to AppKit and uses trzsz -d only for trz/tsz and drag uploads.
+            if jump == nil ? (!trzszWrapped && zmodemFallbackOn) : jumpFallback {
+                let bridge = ZmodemBridge(surface: sv, useWindowSheet: jump != nil)
                 bridge.onActivity = { [weak self, weak bridge] activity in
                     self?.handleZmodemActivity(activity, bridge: bridge)
                 }
@@ -2226,6 +2559,7 @@ class XGhosttyConsoleController: NSWindowController {
     /// ⌘T：复制当前标签，并停在当前目录。
     private func duplicateCurrentTab() {
         guard let id = currentTabId, let tab = tabs[id] else { return }
+        if let ref = tab.jumpReference { openEntries([.jump(ref)], after: id); return }
         let pwd = tab.surface.pwd
         guard let nodeId = tab.nodeId, let node = store.find(nodeId) else {
             openTab(node: nil, workingDirectory: pwd, insertAfter: id)   // 临时本地 shell
@@ -2380,7 +2714,7 @@ class XGhosttyConsoleController: NSWindowController {
     /// - 本地 shell（用户敲 exit）→ 正常关闭，焦点落到剩余最后一个 tab，无 tab 则关窗口。
     private func handleProcessExited(_ tabId: UUID) {
         guard let tab = tabs[tabId] else { return }
-        if let nodeId = tab.nodeId, let node = store.find(nodeId), !node.isLocalShell {
+        if tab.isJumpServer || tab.nodeId.flatMap({ store.find($0) })?.isLocalShell == false {
             tab.exited = true
             refreshTabBar()
             refreshTree()       // 树图标由绿转灰（不再算「已连接」）
@@ -2497,8 +2831,9 @@ class XGhosttyConsoleController: NSWindowController {
     }
 
     @objc private func reconnectExitedTab() {
-        guard let id = currentTabId, let tab = tabs[id], tab.exited,
-              let nodeId = tab.nodeId, let node = store.find(nodeId) else { return }
+        guard let id = currentTabId, let tab = tabs[id], tab.exited else { return }
+        if let ref = tab.jumpReference { openEntries([.jump(ref)], after: id, replace: true); return }
+        guard let nodeId = tab.nodeId, let node = store.find(nodeId) else { return }
         let transport = tab.transport       // sftp 尸体重连仍开 sftp，不退回 ssh
         closeTab(id)
         openTab(node: node, transport: transport)
@@ -2971,7 +3306,7 @@ class XGhosttyConsoleController: NSWindowController {
         switch broadcastTarget {
         case .all:
             candidates = tabOrder.compactMap { tabs[$0] }
-                .filter { !$0.isSFTP }.map { $0.surface }
+                .filter { !$0.isSFTP && (!$0.isJumpServer || $0.connected) }.map { $0.surface }
         case .current:
             if let id = currentTabId, let sv = tabs[id]?.surface { candidates = [sv] }
             else { candidates = [] }
@@ -3018,10 +3353,11 @@ class XGhosttyConsoleController: NSWindowController {
         guard !cmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let targets = broadcastTargets()
         guard !targets.isEmpty else { return }
-        if broadcastTarget != .current && targets.count > 3 {
+        let recipients = tabOrder.compactMap { tabs[$0] }.filter { tab in targets.contains { $0 === tab.surface } }
+        if broadcastTarget != .current && (targets.count > 3 || recipients.contains(where: { $0.isJumpServer })) {
             let alert = NSAlert()
             alert.messageText = "确认广播到\(broadcastTargetLabel)的 \(targets.count) 个会话？"
-            alert.informativeText = "命令：\(cmd)"
+            alert.informativeText = "命令：\(cmd)\n" + recipients.map { $0.jumpSummary ?? $0.title }.joined(separator: "\n")
             alert.alertStyle = .warning
             alert.addButton(withTitle: "发送")
             alert.addButton(withTitle: "取消")
@@ -3032,9 +3368,7 @@ class XGhosttyConsoleController: NSWindowController {
         inputField.recordAndClear(cmd)         // 发送后清空，并计入 ↑/↓ 命令历史
         // 审计：只记真广播（全部/分组），单发当前会话不记（噪音大）。反查命中 tab 取会话名/host。
         if broadcastTarget != .current {
-            let hit = tabOrder.compactMap { tabs[$0] }
-                .filter { tab in targets.contains { $0 === tab.surface } }
-                .map { (name: $0.title, host: $0.nodeId.flatMap { store.find($0)?.host }) }
+            let hit = recipients.map { (name: $0.jumpSummary ?? $0.title, host: $0.nodeId.flatMap { store.find($0)?.host }) }
             BroadcastAuditLog.shared.record(
                 command: cmd, targetLabel: broadcastTargetLabel, targets: hit)
         }
@@ -3246,6 +3580,7 @@ class XGhosttyConsoleController: NSWindowController {
             return true
         }
 
+        if tab.isJumpServer { NSSound.beep(); return true }
         let node = tab.nodeId.flatMap { store.find($0) }
         if node == nil || node?.isLocalShell == true {
             guard let rawSurface = tab.surface.surface else { return false }
@@ -3700,7 +4035,9 @@ extension XGhosttyConsoleController: NSWindowDelegate {
         // 关窗口前 flush 一次布局（防抖有 0.4s 延迟，拖完立即关可能没存上）。
         if layoutStore.layout.autoSave { layoutStore.save(captureLayout()) }
         // 记录当前会话集，供下次「启动恢复上次会话」。
-        layoutStore.setLastSessionIds(currentOpenSessionIds())
+        opening?.cancel()
+        finishLogin()
+        if !startedForJumpServer { layoutStore.setLastEntries(currentEntries()) }
         // 红灯/菜单直接关窗(不逐个 cmd+w)不会走到 closeTab → 残余标签的 surface 会泄漏。
         // 这里对全部残余标签走一遍确定性拆除(closeTab 内含 teardownSurfaceForClose)。
         for id in Array(tabOrder) { closeTab(id) }

@@ -1,5 +1,7 @@
 # XGhostty 执行计划
 
+JumpServer 原生集成的功能优先级、工作区恢复和文件传输决策见 [JumpServer 接入计划](xghostty-jumpserver.md)。
+
 > 基于 Ghostty 私人 fork 自研 XShell/WindTerm 式 SSH 运维座舱。
 > 本文是可执行的工程计划,经 6-agent 对抗评审 + 多轮形态决策敲定。
 > 维护人:liyongda  ·  起草:2026-06-11

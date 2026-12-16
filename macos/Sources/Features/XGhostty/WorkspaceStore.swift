@@ -2,6 +2,20 @@
 import Foundation
 import Combine
 
+enum WorkspaceEntry: Codable, Equatable {
+    case session(UUID)
+    case shell
+    case sftp(UUID)
+    case jump(JumpReference)
+
+    var localID: UUID? {
+        switch self {
+        case .session(let id), .sftp(let id): return id
+        default: return nil
+        }
+    }
+}
+
 /// 一个「工作区」= 一组会话的命名集合（按打开顺序存会话节点 id）。
 /// 运维每天开固定一批生产机：存一次，以后一键全开。
 struct Workspace: Codable, Identifiable, Equatable {
@@ -10,10 +24,14 @@ struct Workspace: Codable, Identifiable, Equatable {
     /// 引用 `SessionNode.id`（按 tab 打开顺序）；打开时已删的节点跳过、重复的各开一个（保真）。
     var sessionIds: [UUID]
 
-    init(id: UUID = UUID(), name: String, sessionIds: [UUID]) {
+    private var entries: [WorkspaceEntry]?
+    var orderedEntries: [WorkspaceEntry] { entries ?? sessionIds.map(WorkspaceEntry.session) }
+
+    init(id: UUID = UUID(), name: String, entries: [WorkspaceEntry]) {
         self.id = id
         self.name = name
-        self.sessionIds = sessionIds
+        self.entries = entries
+        self.sessionIds = entries.compactMap(\.localID)
     }
 }
 

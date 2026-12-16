@@ -1,7 +1,7 @@
 #if XGHOSTTY
 import Foundation
 
-/// SFTP 标签的「已连接」探测器。
+/// SFTP 提示符或 JumpServer SSH 完成认证后的本地标记探测器。
 ///
 /// **背景**：sftp 不会发 OSC 7（远端没有交互登录 shell 上报 `$PWD`），所以 ssh 那套靠 `$pwd`
 /// 首次上报来判定「登录成功」的机制对 sftp 失效——sftp 标签会永远停在「连接中」转圈。
@@ -16,15 +16,21 @@ final class SFTPReadyWatcher {
     private var fired = false
     private var tail = ""
 
-    init(onReady: @escaping () -> Void) { self.onReady = onReady }
+    private let marker: String
+
+    init(marker: String = "sftp>", onReady: @escaping () -> Void) {
+        self.marker = marker
+        self.onReady = onReady
+    }
 
     /// termio 线程：累积近窗扫描 `sftp>`，命中后主线程回调一次（仅一次）。
     func feed(_ data: Data) {
         lock.lock()
         if fired { lock.unlock(); return }
         // 只保留尾部 64 字符即可覆盖跨读取批边界的提示符，避免 tail 无界增长。
-        tail = String((tail + String(decoding: data, as: UTF8.self)).suffix(64))
-        guard tail.contains("sftp>") else { lock.unlock(); return }
+        let chunk = tail + String(decoding: data, as: UTF8.self)
+        tail = String(chunk.suffix(marker.count))
+        guard chunk.contains(marker) else { lock.unlock(); return }
         fired = true
         lock.unlock()
         DispatchQueue.main.async { [onReady] in onReady() }

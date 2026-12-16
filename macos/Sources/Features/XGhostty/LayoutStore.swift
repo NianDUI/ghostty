@@ -23,6 +23,7 @@ struct ConsoleLayout: Codable, Equatable {
     var restoreLastSession: Bool?
     /// 上次关闭窗口时打开的会话节点 id（供 restoreLastSession 恢复；仅有 nodeId 的会话）。
     var lastSessionIds: [UUID]?
+    var lastEntries: [WorkspaceEntry]?
     /// 密码会话是否启用 expect 式自动登录兜底（nil/false=关）：askpass 未生效、ssh 仍在终端问
     /// 密码时，监听到 `password:` 自动答密码。默认关——正常靠 askpass，本项是少数环境的退路。
     var expectAutoLogin: Bool?
@@ -200,13 +201,15 @@ final class LayoutStore {
     }
 
     /// 记录上次打开的会话集（关窗口时调用，供下次启动恢复）。
-    func setLastSessionIds(_ ids: [UUID]) {
-        layout.lastSessionIds = ids
+    func setLastEntries(_ entries: [WorkspaceEntry]) {
+        layout.lastEntries = entries
+        layout.lastSessionIds = entries.compactMap(\.localID)
         persist()
     }
 
     /// 清空布局字段（保留偏好开关 + 上次会话），用于「还原默认布局」。
     func resetLayout() {
+        let entries = layout.lastEntries
         layout = ConsoleLayout(autoSave: layout.autoSave, sortByName: layout.sortByName,
                                collapseDescendants: layout.collapseDescendants,
                                collapseAllOnExit: layout.collapseAllOnExit,
@@ -221,6 +224,7 @@ final class LayoutStore {
                                copyTrimWhitespace: layout.copyTrimWhitespace,
                                searchPerSession: layout.searchPerSession,
                                numberSessionsInGroups: layout.numberSessionsInGroups)
+        layout.lastEntries = entries
         persist()
     }
 

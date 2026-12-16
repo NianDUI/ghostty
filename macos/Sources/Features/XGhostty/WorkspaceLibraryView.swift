@@ -62,7 +62,7 @@ struct WorkspaceLibraryView: View {
             Image(systemName: "rectangle.stack").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
                 Text(w.name).lineLimit(1)
-                Text("\(w.sessionIds.count) 个会话")
+                Text("\(w.orderedEntries.count) 个会话")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             Spacer()
