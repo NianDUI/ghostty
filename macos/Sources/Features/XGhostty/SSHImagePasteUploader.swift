@@ -67,9 +67,13 @@ enum SSHImagePasteUploader {
     }
 
     static func runningSSHArguments(foregroundPID: Int) -> [String]? {
+        runningSSHConnection(foregroundPID: foregroundPID)?.arguments
+    }
+
+    static func runningSSHConnection(foregroundPID: Int) -> SSHImagePasteRunningSSH.Connection? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-axo", "pid=,ppid=,command="]
+        process.arguments = ["-axww", "-o", "pid=,ppid=,command="]
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -80,7 +84,7 @@ enum SSHImagePasteUploader {
             process.waitUntilExit()
             guard process.terminationStatus == 0 else { return nil }
             guard let processList = String(data: data, encoding: .utf8) else { return nil }
-            return SSHImagePasteRunningSSH.uploadArguments(
+            return SSHImagePasteRunningSSH.connection(
                 processList: processList,
                 rootPID: foregroundPID)
         } catch {

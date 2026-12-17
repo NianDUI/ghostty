@@ -323,7 +323,8 @@ extension Ghostty {
                 let mime = String(cString: mimes[i])
                 guard !seen.contains(mime) else { continue }
                 seen.insert(mime)
-                guard let data = pasteboard.ghosttyData(forMime: mime) else { continue }
+                let mapper = mime == "text/plain" ? surfaceView.sshPathMapper() : nil
+                guard let data = pasteboard.ghosttyData(forMime: mime, mapPath: mapper) else { continue }
                 contents.append(.init(mime: mime, data: data))
             }
 

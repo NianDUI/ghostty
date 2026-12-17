@@ -8,6 +8,54 @@ struct SSHImagePasteSettings: Codable, Equatable {
     var enabled: Bool = false
     var maxImageBytes: Int = defaultMaxImageBytes
     var remoteBaseDirectory: String = "/tmp"
+    var mapping: SSHPathMapping?
+}
+
+struct SSHPathMapping: Codable, Equatable {
+    var enabled = true
+    var hosts = ""
+    var rules = "~/WorkSpace = /WorkSpace\n~/Downloads = /Downloads"
+
+    private var targets: [String] {
+        hosts.lowercased().split { $0 == "," || $0.isWhitespace }.map(String.init)
+    }
+
+    func matches(destination: String, checksSharedMounts: Bool = false) -> Bool {
+        guard enabled, let host = destination.split(separator: "@").last else { return false }
+        return targets.isEmpty ? checksSharedMounts : targets.contains(host.lowercased())
+    }
+
+    private var directories: [String: String]? {
+        var result = [String: String]()
+        for line in rules.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, parts[0].hasPrefix("/") || parts[0].hasPrefix("~/"),
+                  parts[1].hasPrefix("/"), !line.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                  !parts.contains(where: { $0.split(separator: "/").contains("..") }) else { return nil }
+            let local = URL(fileURLWithPath: (parts[0] as NSString).expandingTildeInPath, isDirectory: true).path
+            guard local != "/", result[local] == nil else { return nil }
+            result[local] = parts[1] == "/" ? "" : "/" + parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    var validationMessage: String? {
+        guard enabled else { return nil }
+        if targets.contains(where: { $0.contains(where: { "@/*?".contains($0) }) }) {
+            return "请输入 SSH 主机名、别名或 IP，不含用户名或通配符。"
+        }
+        return directories == nil ? "每行填写一个不重复的本机目录 = 远端绝对目录，不能包含 ..。" : nil
+    }
+
+    func remotePath(_ path: String) -> String? {
+        guard enabled, path.hasPrefix("/"), !path.split(separator: "/").contains(".."),
+              !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let directories,
+              let root = directories.keys.filter({ path == $0 || path.hasPrefix($0 + "/") })
+                .max(by: { $0.count < $1.count }), let remote = directories[root] else { return nil }
+        let mapped = remote + path.dropFirst(root.count)
+        return mapped.isEmpty ? "/" : mapped
+    }
 }
 
 final class SSHImagePasteSettingsStore {
@@ -61,7 +109,17 @@ enum SSHImagePastePath {
 /// 从本地 shell 的前台 `ssh ...` 命令提取建立第二条上传连接所需的参数。
 /// 只保留连接相关选项，丢弃 `-t` 和目标后的远端命令。
 enum SSHImagePasteRunningSSH {
+    struct Connection {
+        let arguments: [String]
+        let destination: String
+        let checksSharedMounts: Bool
+    }
+
     static func uploadArguments(commandLine: String) -> [String]? {
+        connection(commandLine: commandLine)?.arguments
+    }
+
+    static func connection(commandLine: String) -> Connection? {
         let tokens = shellWords(commandLine)
         guard let executable = tokens.first,
               (executable as NSString).lastPathComponent == "ssh" else { return nil }
@@ -104,16 +162,24 @@ enum SSHImagePasteRunningSSH {
 
         guard index < tokens.count else { return nil }
         let target = tokens[index]
-        return [
+        let remote = tokens.dropFirst(index + 1).joined(separator: " ")
+        let check = "sudo -n /usr/local/sbin/ensure-workspace && cd /WorkSpace"
+        let checksSharedMounts = remote.hasPrefix(check + "/") || remote.hasPrefix(check + " ") || remote == check
+        let arguments = [
             "-T",
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=accept-new",
         ] + connection + [target]
+        return Connection(arguments: arguments, destination: target, checksSharedMounts: checksSharedMounts)
     }
 
     /// Ghostty 返回的前台 PID 可能是 trzsz/login 包装层；沿它的子进程树寻找真正的 ssh。
     static func uploadArguments(processList: String, rootPID: Int) -> [String]? {
+        connection(processList: processList, rootPID: rootPID)?.arguments
+    }
+
+    static func connection(processList: String, rootPID: Int) -> Connection? {
         struct Entry {
             var pid: Int
             var parentPID: Int
@@ -136,8 +202,8 @@ enum SSHImagePasteRunningSSH {
             let pid = queue.removeFirst()
             guard visited.insert(pid).inserted else { continue }
             if let entry = byPID[pid],
-               let arguments = uploadArguments(commandLine: entry.command) {
-                return arguments
+               let ssh = connection(commandLine: entry.command) {
+                return ssh
             }
             queue.append(contentsOf: children[pid, default: []].map(\.pid))
         }
@@ -180,6 +246,7 @@ struct SSHImagePasteSettingsView: View {
     let onSave: (SSHImagePasteSettings) -> Void
     let onCancel: () -> Void
 
+    @State private var mapping: SSHPathMapping
     @State private var enabled: Bool
     @State private var maxImageBytes: Int
     @State private var remoteBaseDirectory: String
@@ -188,6 +255,7 @@ struct SSHImagePasteSettingsView: View {
          allowedImageSizes: [Int] = [5, 10, 20, 50].map { $0 * 1024 * 1024 },
          onSave: @escaping (SSHImagePasteSettings) -> Void,
          onCancel: @escaping () -> Void) {
+        _mapping = State(initialValue: settings.mapping ?? SSHPathMapping())
         _enabled = State(initialValue: settings.enabled)
         _maxImageBytes = State(initialValue: settings.maxImageBytes)
         _remoteBaseDirectory = State(initialValue: settings.remoteBaseDirectory)
@@ -197,7 +265,8 @@ struct SSHImagePasteSettingsView: View {
     }
 
     private var validationMessage: String? {
-        enabled
+        if let message = mapping.validationMessage { return message }
+        return enabled
             ? SSHImagePasteSettingsValidation.message(remoteBaseDirectory: remoteBaseDirectory)
             : nil
     }
@@ -244,6 +313,20 @@ struct SSHImagePasteSettingsView: View {
                 .font(.system(size: 11)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            Divider()
+            Toggle("自动映射 SSH 共享目录路径", isOn: $mapping.enabled)
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("留空自动识别，或指定 SSH 主机名、IP（逗号分隔）", text: $mapping.hosts)
+                    .sshImagePasteFieldBox()
+                Text("本机目录 = 远端目录（每行一条）").font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $mapping.rules)
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(height: 52)
+                Text("留空时仅识别登录时运行 ensure-workspace 的 SSH 会话。拖放或 ⌘V 粘贴只转换路径，不上传文件。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            .disabled(!mapping.enabled)
+
             if let validationMessage {
                 Text(validationMessage).font(.system(size: 11)).foregroundStyle(.red)
             }
@@ -276,7 +359,8 @@ struct SSHImagePasteSettingsView: View {
         onSave(.init(
             enabled: enabled,
             maxImageBytes: maxImageBytes,
-            remoteBaseDirectory: directory))
+            remoteBaseDirectory: directory,
+            mapping: mapping))
     }
 }
 

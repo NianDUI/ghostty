@@ -37,14 +37,21 @@ extension NSPasteboard {
     /// - Tries to get the absolute filesystem path of the file in the pasteboard if there is one and ensures the file path is properly escaped.
     /// - Tries to get any string from the pasteboard.
     /// If all of the above fail, returns None.
-    func getOpinionatedStringContents() -> String? {
+    func getOpinionatedStringContents(mapPath: ((String) -> String?)? = nil) -> String? {
         let strings = (pasteboardItems ?? []).compactMap { item in
             if let plist = item.propertyList(forType: .fileURL),
                let fileURL = NSURL(pasteboardPropertyList: plist, ofType: .fileURL) as URL?,
                fileURL.isFileURL {
-                return Ghostty.Shell.escape(fileURL.path)
+                return Ghostty.Shell.escape(mapPath?(fileURL.path) ?? fileURL.path)
             } else {
-                return item.string(forType: .string)
+                guard let text = item.string(forType: .string) else { return nil }
+                // A simple path may refer to a file yet to be created. For ambiguous
+                // input such as a command with arguments, require a literal file.
+                if text.hasPrefix("/"), let mapped = mapPath?(text),
+                   Ghostty.Shell.escape(text) == text || FileManager.default.fileExists(atPath: text) {
+                    return Ghostty.Shell.escape(mapped)
+                }
+                return text
             }
         }
 
@@ -72,10 +79,10 @@ extension NSPasteboard {
     /// files are additionally served as "text/uri-list" (RFC 2483, the
     /// type X11/Wayland clipboards carry file copies under). All other
     /// types are mapped through UTType.
-    func ghosttyData(forMime mime: String) -> Data? {
+    func ghosttyData(forMime mime: String, mapPath: ((String) -> String?)? = nil) -> Data? {
         switch mime {
         case "text/plain":
-            guard let str = getOpinionatedStringContents() else { return nil }
+            guard let str = getOpinionatedStringContents(mapPath: mapPath) else { return nil }
             return Data(str.utf8)
 
         case "text/uri-list":

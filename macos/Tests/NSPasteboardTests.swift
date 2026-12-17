@@ -67,6 +67,30 @@ private func fileURLItem(_ urlString: String) -> NSPasteboardItem {
 /// and return nil when nothing usable is found. Multiple results join with a space.
 struct NSPasteboardOpinionatedContentsTests {
 
+    @Test func mappedDropAndPaste() {
+        let pb = makePasteboard()
+        defer { pb.releaseGlobally() }
+        let mapping = SSHPathMapping(enabled: true, hosts: "vm", rules: "/Users/test = /share")
+        pb.writeObjects([fileURLItem("file:///Users/test/a%20b"), fileURLItem("file:///tmp/c")])
+        #expect(pb.getOpinionatedStringContents(mapPath: mapping.remotePath) == "/share/a\\ b /tmp/c")
+        #expect(pb.ghosttyData(forMime: "text/plain", mapPath: mapping.remotePath) == Data("/share/a\\ b /tmp/c".utf8))
+        #expect(pb.getOpinionatedStringContents() == "/Users/test/a\\ b /tmp/c")
+        pb.clearContents()
+        let path = NSHomeDirectory() + "/WorkSpace/IdeaProjects/demo/test.txt"
+        pb.writeObjects([stringItem(path)])
+        let automatic = SSHPathMapping()
+        let data = pb.ghosttyData(forMime: "text/plain", mapPath: automatic.remotePath)
+        #expect(data == Data("/WorkSpace/IdeaProjects/demo/test.txt".utf8))
+        pb.clearContents()
+        let directory = FileManager.default.temporaryDirectory.path
+        let textMapping = SSHPathMapping(enabled: true, hosts: "vm", rules: directory + " = /share")
+        pb.writeObjects([stringItem(directory)])
+        #expect(pb.getOpinionatedStringContents(mapPath: textMapping.remotePath) == "/share")
+        pb.clearContents()
+        pb.writeObjects([stringItem(directory + "/tool --help")])
+        #expect(pb.getOpinionatedStringContents(mapPath: textMapping.remotePath) == directory + "/tool --help")
+    }
+
     // MARK: - Plain String Contents
 
     @Test func testSingleStringItem() {

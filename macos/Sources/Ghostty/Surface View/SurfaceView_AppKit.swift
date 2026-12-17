@@ -551,6 +551,24 @@ extension Ghostty {
             }
         }
 
+        /// Resolve the foreground SSH destination lazily, once per drop or paste.
+        func sshPathMapper() -> ((String) -> String?)? {
+            let mapping = SSHImagePasteSettingsStore.shared.load().mapping ?? SSHPathMapping()
+            guard mapping.enabled else { return nil }
+            var matches: Bool?
+            return { [weak self] path in
+                guard let mapped = mapping.remotePath(path), let surface = self?.surface else { return nil }
+                if matches == nil {
+                    guard let pid = Int(exactly: ghostty_surface_foreground_pid(surface)), pid > 0 else { return nil }
+                    let ssh = SSHImagePasteUploader.runningSSHConnection(foregroundPID: pid)
+                    matches = ssh.map {
+                        mapping.matches(destination: $0.destination, checksSharedMounts: $0.checksSharedMounts)
+                    } ?? false
+                }
+                return matches == true ? mapped : nil
+            }
+        }
+
         /// SSH 图片粘贴上传完成后，把远程文件路径写入当前 PTY。
         func sshImagePasteSendBytes(_ data: Data) {
 #if XGHOSTTY
@@ -5440,7 +5458,7 @@ extension Ghostty.SurfaceView {
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         let pb = sender.draggingPasteboard
 
-        let content = pb.getOpinionatedStringContents()
+        let content = pb.getOpinionatedStringContents(mapPath: sshPathMapper())
 
         if let content {
             DispatchQueue.main.async {
