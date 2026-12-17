@@ -156,6 +156,62 @@ private struct JumpSiteSettings: View {
     }
 }
 
+struct JumpLoginCommandsView: View {
+    @ObservedObject var site: JumpSite
+    let asset: JumpSite.Asset
+    let close: () -> Void
+    @State private var settings: JumpSite.CommandSettings?
+    @State private var drafts: [String: String] = [:]
+    @State private var account = ""
+    @State private var message = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("登录后执行", systemImage: "terminal").font(.headline)
+            Text("\(site.label)  /  \(asset.name)  ·  \(asset.address)").foregroundStyle(.secondary)
+            if let settings {
+                Picker("SSH 账号", selection: $account) {
+                    ForEach(settings.accounts) { item in
+                        if let id = item.id {
+                            Text([item.name, item.username ?? item.alias].compactMap { $0 }
+                                .joined(separator: " · ")).tag(id)
+                        }
+                    }
+                }
+                Text("每行一条。留空保存可取消该账号的自动执行。")
+                TextEditor(text: Binding(get: { drafts[account] ?? "" }, set: { drafts[account] = $0 }))
+                    .font(.system(size: 13, design: .monospaced))
+                    .frame(height: 136).consoleEditorBox().id(account)
+                Text("新连接、重连和工作区恢复时都会执行。命令以明文保存在本机，请勿填写密码或令牌。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if message.isEmpty {
+                ProgressView("正在读取授权账号…").controlSize(.small)
+            }
+            if !message.isEmpty { Text(message).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("取消", action: close).keyboardShortcut(.cancelAction)
+                Button("保存") {
+                    guard let settings else { return }
+                    do {
+                        try site.saveCommands(settings, drafts: drafts)
+                        close()
+                    } catch { message = JumpServerError.describe(error) }
+                }.keyboardShortcut(.defaultAction).disabled(settings == nil)
+            }
+        }
+        .padding(20).frame(width: 500)
+        .task {
+            do {
+                let result = try await site.commandSettings(for: asset)
+                drafts = result.drafts
+                account = result.preferred
+                settings = result
+            } catch { message = JumpServerError.describe(error) }
+        }
+    }
+}
+
 struct JumpTreeActions {
     let sortByName, numberSessions: Bool
     let collapseDescendants: Bool
@@ -163,6 +219,7 @@ struct JumpTreeActions {
     let selection: Set<JumpTarget>
     let select: (Set<JumpTarget>) -> Void
     let open: ([JumpTarget], JumpAccountMode) -> Void
+    let editCommands: (JumpSite, JumpSite.Asset) -> Void
     let focus: (JumpTarget) -> Void
     let opened, connected: Set<JumpTarget>
 }
@@ -350,6 +407,7 @@ struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
                     Button("打开会话") { open([asset]) }
                     Button("临时选择账号连接…") { actions.open([target], .temporary) }
                     Button("选择账号并记住…") { actions.open([target], .remember) }
+                    Button("登录后执行…") { actions.editCommands(site, asset) }
                     if opened { Button("切到已打开") { actions.focus(target) } }
                     Button("复制地址") {
                         NSPasteboard.general.clearContents()

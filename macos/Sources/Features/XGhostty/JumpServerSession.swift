@@ -59,10 +59,11 @@ struct JumpConnection {
     let ticket: JumpServerTicket
     let transferEnabled: Bool
     let logEnabled: Bool
+    let loginCommands: [String]
 
     var summary: String { "\(scope) · \(title) · \(address)" }
 
-    static let readyMarker = "XGhostty-JMS-connected"
+    let readyMarker = "XGhostty-JMS-connected-" + UUID().uuidString
 
     struct Launch {
         let command: String
@@ -74,7 +75,7 @@ struct JumpConnection {
     /// Remote data supplies only validated endpoint fields. Local preferences cannot override the token grant.
     func launch(trzszPath: String?, trzsz: Bool, zmodem: Bool) -> Launch {
         let ssh = "/usr/bin/ssh -F /dev/null -o StrictHostKeyChecking=accept-new " +
-            "-o PermitLocalCommand=yes -o 'LocalCommand=echo \(Self.readyMarker)' " +
+            "-o PermitLocalCommand=yes -o 'LocalCommand=echo \(readyMarker)' " +
             "-o PreferredAuthentications=password -o NumberOfPasswordPrompts=1 " +
             "-p \(ticket.endpoint.port) -l JMS-\(ticket.token.id) -- \(ticket.endpoint.host)"
         guard ticket.allowsTransfer else {
@@ -366,6 +367,61 @@ final class JumpSite: ObservableObject, Identifiable {
         return inventory.filter { found.contains($0.id) && $0.isActive != false }
     }
 
+    // Keep commands out of workspace references and connection arguments. A temporary
+    // account must never inherit commands written for the default account.
+    struct CommandSettings {
+        let target: JumpTarget
+        let accounts: [JumpServerClient.Account]
+        let preferred: String
+        var drafts: [String: String]
+    }
+
+    private var commandsKey: String { "jms.loginCommands." + id }
+
+    private func commandKey(_ target: JumpTarget, _ account: String) -> String {
+        target.preferenceKey + "." + Data(account.utf8).base64EncodedString()
+    }
+
+    private func commands(_ target: JumpTarget, _ account: String) -> [String] {
+        defaults.dictionary(forKey: commandsKey)?[commandKey(target, account)] as? [String] ?? []
+    }
+
+    func commandSettings(for asset: Asset) async throws -> CommandSettings {
+        guard let client, let user = profile?.id else { throw JumpSessionExpired.loginRequired }
+        let version = generation
+        let identity = try await client.profile()
+        guard identity.id == user, version == generation else { throw JumpSessionExpired.loginRequired }
+        let (detail, accounts) = try await client.detail(asset)
+        guard version == generation, self.client === client else { throw CancellationError() }
+        let target = self.target(detail)
+        let ids = accounts.compactMap(\.id)
+        guard let first = ids.first else { throw JumpServerError(message: "没有可用的 SSH 账号。") }
+        let preferred = defaults.string(forKey: target.preferenceKey).flatMap { ids.contains($0) ? $0 : nil }
+        var drafts = [String: String]()
+        for id in ids { drafts[id] = commands(target, id).joined(separator: "\n") }
+        return CommandSettings(target: target, accounts: accounts, preferred: preferred ?? first, drafts: drafts)
+    }
+
+    func saveCommands(_ settings: CommandSettings, drafts: [String: String]) throws {
+        guard settings.target.site == id, settings.target.user == profile?.id else {
+            throw JumpServerError(message: "登录身份已变化，请重新打开设置。")
+        }
+        var stored = defaults.dictionary(forKey: commandsKey) ?? [:]
+        for (id, original) in settings.drafts {
+            guard let text = drafts[id], text != original else { continue }
+            let lines = text.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            guard !lines.contains(where: { $0.rangeOfCharacter(from: .controlCharacters) != nil }) else {
+                throw JumpServerError(message: "命令不能包含制表符或其他控制字符。")
+            }
+            let key = commandKey(settings.target, id)
+            if lines.isEmpty { stored.removeValue(forKey: key) } else { stored[key] = lines }
+        }
+        defaults.set(stored, forKey: commandsKey)
+    }
+
+    func forgetCommands() { defaults.removeObject(forKey: commandsKey) }
+
     func connect(_ target: JumpTarget, account: String?, choose: JumpAccountMode,
                  batch: JumpBatchAccount? = nil, prompt: JumpServerClient.Prompt? = nil,
                  picker: (Asset, [JumpServerClient.Account], String?) -> String?) async throws -> JumpConnection {
@@ -401,7 +457,8 @@ final class JumpSite: ObservableObject, Identifiable {
         return JumpConnection(reference: JumpReference(target: resolved, account: selected, service: "ssh"),
                               title: "\(asset.name) · \(entry.username ?? entry.name ?? selected)",
                               address: asset.address, scope: scope, ticket: ticket,
-                              transferEnabled: transferEnabled && ticket.allowsTransfer, logEnabled: logEnabled)
+                              transferEnabled: transferEnabled && ticket.allowsTransfer, logEnabled: logEnabled,
+                              loginCommands: commands(resolved, selected))
     }
 }
 
@@ -493,6 +550,7 @@ final class JumpServerSession: ObservableObject {
     func remove(_ site: JumpSite) {
         site.logout()
         site.forgetDisclosure()
+        site.forgetCommands()
         JumpServerKeychain(origin: site.id).write(nil)
         site.transferEnabled = false
         site.logEnabled = false

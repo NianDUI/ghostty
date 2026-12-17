@@ -541,6 +541,9 @@ extension Ghostty {
         }
 
         fileprivate func sendSharedBytes(_ data: Data) {
+#if XGHOSTTY
+            jumpLoginWatcher?.cancelForInput()
+#endif
             guard let surface else { return }
             data.withUnsafeBytes { rawBuffer in
                 guard let ptr = rawBuffer.bindMemory(to: CChar.self).baseAddress else { return }
@@ -550,6 +553,9 @@ extension Ghostty {
 
         /// SSH 图片粘贴上传完成后，把远程文件路径写入当前 PTY。
         func sshImagePasteSendBytes(_ data: Data) {
+#if XGHOSTTY
+            jumpLoginWatcher?.cancelForInput()
+#endif
             guard let surface else { return }
             data.withUnsafeBytes { rawBuffer in
                 guard let ptr = rawBuffer.bindMemory(to: CChar.self).baseAddress else { return }
@@ -558,8 +564,11 @@ extension Ghostty {
         }
 
 #if XGHOSTTY
+        weak var jumpLoginWatcher: JumpShellWatcher?
+
         /// XGhostty spike：对外开放的 send_bytes（座舱广播用，绕过 bracketed-paste 直写 pty）。
         func xghosttySendBytes(_ data: Data) {
+            jumpLoginWatcher?.cancelForInput()
             guard let surface else { return }
             data.withUnsafeBytes { rawBuffer in
                 guard let ptr = rawBuffer.bindMemory(to: CChar.self).baseAddress else { return }
@@ -1297,6 +1306,9 @@ extension Ghostty {
         }
 
         override func keyDown(with event: NSEvent) {
+#if XGHOSTTY
+            jumpLoginWatcher?.cancelForInput()
+#endif
             guard let surface = self.surface else {
                 self.interpretKeyEvents([event])
                 return
@@ -1860,6 +1872,9 @@ extension Ghostty {
 
         @IBAction func paste(_ sender: Any?) {
             if forwardEditActionToAttachedSheet(#selector(NSText.paste(_:)), sender: sender) { return }
+#if XGHOSTTY
+            jumpLoginWatcher?.cancelForInput()
+#endif
             guard let surface = self.surface else { return }
             let action = "paste_from_clipboard"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -1869,6 +1884,9 @@ extension Ghostty {
 
         @IBAction func pasteAsPlainText(_ sender: Any?) {
             if forwardEditActionToAttachedSheet(#selector(NSText.paste(_:)), sender: sender) { return }
+#if XGHOSTTY
+            jumpLoginWatcher?.cancelForInput()
+#endif
             guard let surface = self.surface else { return }
             let action = "paste_from_clipboard"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -1878,6 +1896,9 @@ extension Ghostty {
 
         @IBAction func pasteSelection(_ sender: Any?) {
             if forwardEditActionToAttachedSheet(#selector(NSText.paste(_:)), sender: sender) { return }
+#if XGHOSTTY
+            jumpLoginWatcher?.cancelForInput()
+#endif
             guard let surface = self.surface else { return }
             let action = "paste_from_selection"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -5177,6 +5198,9 @@ extension Ghostty.SurfaceView: NSTextInputClient {
     }
 
     func insertText(_ string: Any, replacementRange: NSRange) {
+#if XGHOSTTY
+        jumpLoginWatcher?.cancelForInput()
+#endif
         // We must have an associated event
         guard NSApp.currentEvent != nil else { return }
 
@@ -5336,6 +5360,9 @@ extension Ghostty.SurfaceView: NSServicesMenuRequestor {
     }
 
     func readSelection(from pboard: NSPasteboard) -> Bool {
+#if XGHOSTTY
+        jumpLoginWatcher?.cancelForInput()
+#endif
         guard let surface = self.surface else { return false }
         guard let str = pboard.getOpinionatedStringContents() else { return false }
 

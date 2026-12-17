@@ -908,6 +908,7 @@ private final class OpenTab {
     var expect: ExpectAutoLogin?
     /// sftp「已连接」探测器（sftp 不发 OSC7，靠扫 `sftp>` 提示符判定）；命中后撤订阅置 nil。
     var sftpWatcher: SFTPReadyWatcher?
+    var shellWatcher: JumpShellWatcher?
     /// ZMODEM(rz/sz)文件传输桥接器（开关开 + ssh 会话时常驻订阅，侦测触发头桥接本机 lrzsz）。
     var zmodem: ZmodemBridge?
     /// sftp 标签：不入「全部/分组」群发（sftp 提示符不接受 shell 命令，群发到它无意义且危险）。
@@ -1977,6 +1978,12 @@ class XGhosttyConsoleController: NSWindowController {
             guard let self else { return }
             self.openEntries(targets.map { .jump(JumpReference(target: $0, account: "", service: "ssh")) },
                              choose: choose, batchTargets: targets.count > 1 ? targets : [])
+        }, editCommands: { [weak self] site, asset in
+            guard let self, let window = self.window, self.editorSheet == nil else { return }
+            let view = JumpLoginCommandsView(site: site, asset: asset) { [weak self] in self?.dismissEditor() }
+            let sheet = self.makeThemedSheet(view)
+            self.editorSheet = sheet
+            window.beginSheet(sheet)
         }, focus: { [weak self] target in
             guard let self, let id = self.tabOrder.first(where: {
                 self.tabs[$0]?.jumpReference?.target == target && self.tabs[$0]?.exited == false
@@ -2288,6 +2295,23 @@ class XGhosttyConsoleController: NSWindowController {
         return ResolvedAuth(password: XGhosttyCredentialStore.shared.password(for: node.id))
     }
 
+    private func armLoginCommands(_ commands: [String], marker: String, for tab: OpenTab, id: UUID) {
+        let watcher = JumpShellWatcher(marker: marker) { [weak self, weak tab] ready in
+            guard let self, let tab, let watcher = tab.shellWatcher else { return }
+            tab.surface.xghosttyRemoveOutputSink(key: watcher)
+            tab.surface.jumpLoginWatcher = nil
+            tab.shellWatcher = nil
+            guard ready, self.tabs[id] === tab, !tab.exited, !tab.surface.processExited,
+                  !tab.surface.passwordInput else { return }
+            tab.surface.xghosttySendBytes(Self.sendBytes(for: commands.joined(separator: "\n")))
+        }
+        tab.shellWatcher = watcher
+        tab.surface.jumpLoginWatcher = watcher
+        tab.surface.xghosttyAddOutputSink(key: watcher) { [weak watcher] data in
+            DispatchQueue.main.async { [weak watcher] in watcher?.feed(data) }
+        }
+    }
+
     /// 新建一个标签。
     /// - node: nil 表示临时本地 shell（tab 栏空白双击）。
     /// - workingDirectory: 本地 cwd（本地 shell 复制时用）。
@@ -2475,7 +2499,7 @@ class XGhosttyConsoleController: NSWindowController {
                 tab.connected = true
             } else if transport == .sftp || jump != nil {
                 // sftp 不发 OSC7，靠扫描输出里首个 `sftp>` 提示符判定登录成功（经分发器，与日志/expect 并存）。
-                let watcher = SFTPReadyWatcher(marker: jump == nil ? "sftp>" : JumpConnection.readyMarker) { [weak self, weak tab] in
+                let watcher = SFTPReadyWatcher(marker: jump?.readyMarker ?? "sftp>") { [weak self, weak tab] in
                     guard let tab, let watcher = tab.sftpWatcher else { return }
                     tab.connected = true
                     tab.surface.xghosttyRemoveOutputSink(key: watcher)   // 已就绪，撤探测订阅
@@ -2501,6 +2525,9 @@ class XGhosttyConsoleController: NSWindowController {
                     }
             }
             tabs[tabId] = tab
+            if let jump, !jump.loginCommands.isEmpty {
+                armLoginCommands(jump.loginCommands, marker: jump.readyMarker, for: tab, id: tabId)
+            }
             // Confirmation callbacks originate inside libghostty. Defer UI work
             // until the callback returns, and keep the subscription tab-owned.
             tab.clipboardConfirmationCancellable = sv.$pendingClipboardConfirmation
@@ -2690,6 +2717,7 @@ class XGhosttyConsoleController: NSWindowController {
             tab.surface.xghosttyRemoveOutputSink(key: expect)
             expect.disarm()
         }
+        tab.shellWatcher?.finish(false)
         if let watcher = tab.sftpWatcher {                                // 撤 sftp「已连接」探测订阅
             tab.surface.xghosttyRemoveOutputSink(key: watcher)
         }
@@ -2716,6 +2744,7 @@ class XGhosttyConsoleController: NSWindowController {
         guard let tab = tabs[tabId] else { return }
         if tab.isJumpServer || tab.nodeId.flatMap({ store.find($0) })?.isLocalShell == false {
             tab.exited = true
+            tab.shellWatcher?.finish(false)
             refreshTabBar()
             refreshTree()       // 树图标由绿转灰（不再算「已连接」）
             if tabId == currentTabId { updateExitBar() }
