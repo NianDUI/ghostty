@@ -7,6 +7,12 @@ struct JumpServerSmoke {
     @MainActor
     static func main() async throws {
         _ = NSApplication.shared
+        precondition(SessionSearch("  ").isEmpty)
+        precondition(SessionSearch("  02. HK-test-01  ").matches(name: "hk-test-01"))
+        precondition(SessionSearch("支付 api").matches(name: "API 支付服务"))
+        precondition(SessionSearch("api 10.20").matches(name: "API 服务", host: "10.20.0.1"))
+        precondition(SessionSearch("20.0").matches(name: "服务", host: "10.20.0.1"))
+        precondition(!SessionSearch("web 10.20").matches(name: "API", host: "10.20.0.1"))
         for badSite in ["http://example.invalid", "https://user:pass@example.invalid", "https://example.invalid/path"] {
             precondition((try? JumpServerClient(address: badSite)) == nil)
         }
@@ -19,6 +25,30 @@ struct JumpServerSmoke {
         precondition(!login.absoluteString.contains(attempt.verifier))
         let callback = "jms2://auth/callback?state=\(attempt.state)&code=fixture%2B"
         guard let valid = URL(string: callback) else { fatalError() }
+        let external = JumpServerOAuth(site: origin)
+        let returned = try await external.openExternal(login) { opened in
+            precondition(opened == login)
+            precondition(!JumpServerOAuth.receive(URL(string: callback + "&state=other")!))
+            precondition(!JumpServerOAuth.receive(URL(string: "jms2://auth/callback?state=wrong&code=a")!))
+            precondition(!JumpServerOAuth.receive(URL(string: callback.replacingOccurrences(of: "auth/", with: "other/"))!))
+            precondition(JumpServerOAuth.receive(valid))
+            precondition(!JumpServerOAuth.receive(valid))
+            return true
+        }
+        precondition(returned == valid)
+        do {
+            _ = try await external.openExternal(login) { _ in false }
+            fatalError("failed browser launch should throw")
+        } catch is JumpServerError {}
+        precondition(!JumpServerOAuth.receive(valid))
+        do {
+            _ = try await external.openExternal(login) { _ in
+                external.logout(forget: false)
+                return true
+            }
+            fatalError("cancelled callback should throw")
+        } catch is CancellationError {}
+        precondition(!JumpServerOAuth.receive(valid))
         let body = try attempt.exchange(valid)
         let parameters = String(data: body, encoding: .utf8) ?? ""
         precondition(parameters.contains("code_verifier=" + attempt.verifier) && parameters.contains("code=fixture%2B"))

@@ -62,14 +62,19 @@ final class JumpServerOAuth: NSObject, ASWebAuthenticationPresentationContextPro
                 .appending(queryItems: parameters.map { URLQueryItem(name: $0.key, value: $0.value) })
         }
 
-        func exchange(_ callback: URL) throws -> Data {
+        static func callbackItems(_ callback: URL) throws -> [URLQueryItem] {
             let rejected = JumpServerError(message: "网页授权未通过或回调无效，请重新登录。")
             guard let parts = URLComponents(url: callback, resolvingAgainstBaseURL: false),
                   parts.scheme == "jms2", parts.host == "auth", ["/callback", "/callback/"].contains(parts.path),
                   parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil else { throw rejected }
             var query = URLComponents()
             query.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "&amp;", with: "&")
-            let items = query.queryItems ?? []
+            return query.queryItems ?? []
+        }
+
+        func exchange(_ callback: URL) throws -> Data {
+            let rejected = JumpServerError(message: "网页授权未通过或回调无效，请重新登录。")
+            let items = try Self.callbackItems(callback)
             let codes = items.filter { $0.name == "code" }
             guard !items.contains(where: { $0.name == "error" }),
                   items.filter({ $0.name == "state" }) == [URLQueryItem(name: "state", value: state)],
@@ -125,7 +130,49 @@ final class JumpServerOAuth: NSObject, ASWebAuthenticationPresentationContextPro
         anchor ?? NSApp.keyWindow ?? NSWindow()
     }
 
+    // Multiple sites can authorize concurrently. Never route a URL by window focus.
+    private static var pendingLogins: [String: JumpServerOAuth] = [:]
+    private var externalState: String?
+    private var timeout: Task<Void, Never>?
+
+    static var handlesCallback: Bool {
+        guard let url = URL(string: Attempt.callback),
+              let owner = NSWorkspace.shared.urlForApplication(toOpen: url) else { return false }
+        return owner.resolvingSymlinksInPath().path == Bundle.main.bundleURL.resolvingSymlinksInPath().path
+    }
+
+    static func receive(_ url: URL) -> Bool {
+        guard let items = try? Attempt.callbackItems(url) else { return false }
+        let states = items.filter { $0.name == "state" }
+        guard states.count == 1, let state = states.first?.value, let login = pendingLogins[state] else { return false }
+        login.complete(.success(url))
+        login.anchor?.makeKeyAndOrderFront(nil)
+        return true
+    }
+
+    func openExternal(_ url: URL, open: (URL) -> Bool) async throws -> URL {
+        try Task.checkCancellation()
+        guard !closed, continuation == nil,
+              let state = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "state" })?.value, !state.isEmpty,
+              Self.pendingLogins[state] == nil else { throw CancellationError() }
+        return try await withCheckedThrowingContinuation { pending in
+            continuation = pending
+            externalState = state
+            Self.pendingLogins[state] = self
+            timeout = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: 300_000_000_000) } catch { return }
+                self?.complete(.failure(JumpServerError(message: "网页授权超时，请重新打开授权页面。")))
+            }
+            if !open(url) { complete(.failure(JumpServerError(message: "无法打开默认浏览器，请使用系统授权。"))) }
+        }
+    }
+
     private func complete(_ result: Result<URL, Error>) {
+        if let externalState { Self.pendingLogins.removeValue(forKey: externalState) }
+        externalState = nil
+        timeout?.cancel()
+        timeout = nil
         let pending = continuation
         continuation = nil
         browser = nil
@@ -169,8 +216,15 @@ final class JumpServerOAuth: NSObject, ASWebAuthenticationPresentationContextPro
         return result
     }
 
-    func login(window: NSWindow, expired: @escaping @MainActor () -> Void) async throws {
-        try await login(authorize: { try await self.authorize($0, window: window) }, expired: expired)
+    func login(window: NSWindow, external: Bool, expired: @escaping @MainActor () -> Void) async throws {
+        anchor = window
+        try await login(authorize: { url in
+            guard external else { return try await self.authorize(url, window: window) }
+            guard Self.handlesCallback else {
+                throw JumpServerError(message: "授权链接的默认应用已变化，请重新选择登录方式。")
+            }
+            return try await self.openExternal(url) { NSWorkspace.shared.open($0) }
+        }, expired: expired)
     }
 
     func login(authorize: (URL) async throws -> URL, expired: @escaping @MainActor () -> Void) async throws {

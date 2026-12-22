@@ -16,6 +16,8 @@ struct JumpServerView: View {
     @State private var loginClient: JumpServerClient?
     @State private var address = ""
     @State private var message = ""
+    private enum LoginMode { case external, system, embedded }
+    @State private var mode = LoginMode.external
     @State private var job: Task<Void, Never>?
 
     var body: some View {
@@ -30,10 +32,29 @@ struct JumpServerView: View {
                 Text(login.id).foregroundStyle(.secondary)
                 if client.oauth != nil {
                     Spacer()
-                    Text("请在系统浏览器完成网页授权，成功后会自动返回并加载资产。")
-                    if job == nil {
-                        Button("重新打开授权页面") { start(login) }
-                        Button("使用站点内嵌登录") { start(login, systemBrowser: false) }
+                    if job != nil {
+                        Text("请在浏览器完成授权，允许打开 XGhostty 后将自动加载资产。")
+                        if mode == .external {
+                            Button("取消本次授权") {
+                                job?.cancel()
+                                client.oauth?.logout(forget: false)
+                            }
+                        }
+                    } else {
+                        if JumpServerOAuth.handlesCallback {
+                            Button("在默认浏览器打开授权页面") { start(login) }
+                        } else {
+                            Text("普通浏览器授权需要由 XGhostty 打开 jms2:// 链接。")
+                            Text("设为默认后，其他 JumpServer 客户端的授权链接也会交给 XGhostty。选用系统授权可保留现有设置。")
+                                .foregroundStyle(.secondary)
+                            Button("将 XGhostty 设为 jms2 默认应用并打开网页") {
+                                useDefaultBrowser(login)
+                            }
+                        }
+                        HStack {
+                            Button("使用系统授权") { start(login, mode: .system) }
+                            Button("使用站点内嵌登录") { start(login, mode: .embedded) }
+                        }
                     }
                     Spacer()
                 } else {
@@ -84,13 +105,34 @@ struct JumpServerView: View {
         }
     }
 
-    private func start(_ site: JumpSite, systemBrowser: Bool = true) {
+    private func useDefaultBrowser(_ site: JumpSite) {
+        mode = .external
+        message = ""
+        job = Task { @MainActor in
+            do {
+                try await NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpenURLsWithScheme: "jms2")
+                try Task.checkCancellation()
+                guard JumpServerOAuth.handlesCallback else {
+                    throw JumpServerError(message: "默认应用未更改，可改用系统授权。")
+                }
+                job = nil
+                start(site)
+            } catch {
+                job = nil
+                message = JumpServerError.describe(error)
+            }
+        }
+    }
+
+    private func start(_ site: JumpSite, mode: LoginMode = .external) {
+        self.mode = mode
+        let systemBrowser = mode != .embedded
         do {
             try site.beginLogin(systemBrowser: systemBrowser, replacing: loginClient)
             loginClient = site.client
             message = ""
             login = site
-            if systemBrowser { verify(site) }
+            if mode == .system || (mode == .external && JumpServerOAuth.handlesCallback) { verify(site) }
         } catch { message = JumpServerError.describe(error) }
     }
 
@@ -98,22 +140,26 @@ struct JumpServerView: View {
         job = Task { @MainActor [site] in
             defer { job = nil }
             do {
-                if let oauth = site.client?.oauth {
-                    guard let window = NSApp.keyWindow ?? NSApp.mainWindow else {
-                        throw JumpServerError(message: "请在当前窗口重新打开授权页面。")
-                    }
-                    try await oauth.login(window: window, expired: site.expirationHandler(oauth))
-                }
-                try await site.authenticate()
-                site.setShown(true)
-                try Task.checkCancellation()
-                login = nil
-                loginClient = nil
-                onClose()
+                try await authenticate(site)
             } catch is CancellationError {
                 message = "授权已取消。"
             } catch { message = JumpServerError.describe(error) }
         }
+    }
+
+    private func authenticate(_ site: JumpSite) async throws {
+        if let oauth = site.client?.oauth {
+            guard let window = NSApp.keyWindow ?? NSApp.mainWindow else {
+                throw JumpServerError(message: "请在当前窗口重新打开授权页面。")
+            }
+            try await oauth.login(window: window, external: mode == .external, expired: site.expirationHandler(oauth))
+        }
+        try await site.authenticate()
+        site.setShown(true)
+        try Task.checkCancellation()
+        login = nil
+        loginClient = nil
+        onClose()
     }
 }
 
@@ -227,7 +273,7 @@ struct JumpTreeActions {
 struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
     let headerModifier: HeaderModifier
     @ObservedObject var site: JumpSite
-    let query: String
+    let query: SessionSearch
     let actions: JumpTreeActions
     let depth: Int
     let below: Bool
@@ -297,7 +343,11 @@ struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
                 .compactMap { $0 }.joined(separator: " · "))
             if !site.message.isEmpty {
                 Text(site.message).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                if site.canRetryRestore { Button("重试恢复登录", action: toggleSite) }
+                if site.canRetryRestore {
+                    Button("重试恢复登录", action: toggleSite)
+                } else if site.profile == nil && !site.signingIn && !site.restoring {
+                    Button("重新授权", action: toggleSite)
+                }
                 if site.profile != nil { Button("重新登录") { actions.login(site) } }
             }
             if site.profile != nil && (site.disclosure.shown || !query.isEmpty) {
@@ -316,7 +366,7 @@ struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
                     branch("", ancestors: [])
                 } else {
                     rows(site.inventory.filter {
-                        $0.name.localizedCaseInsensitiveContains(query) || $0.address.localizedCaseInsensitiveContains(query)
+                        query.matches(name: $0.name, host: $0.address)
                     }, depth: 0)
                 }
             }

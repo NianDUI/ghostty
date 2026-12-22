@@ -378,26 +378,14 @@ private struct SessionTreeView: View {
     let scrollTarget: UUID?         // 方向键导航后要滚到可视区的行（nil=不滚）
     let actions: SessionTreeActions
 
-    @State private var query: String = ""
+    @State private var searchText = ""
+    private var query: SessionSearch { SessionSearch(searchText) }
     @State private var dragging: UUID?               // 正在拖拽的节点
     @State private var dropTargetId: UUID?           // 当前拖拽落点行
     @State private var dropPosition: DropPosition = .into  // 落点相对位置
 
     var body: some View {
         VStack(spacing: 0) {
-            // 搜索框：按名称 / IP 过滤。
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                TextField("搜索名称 / IP", text: $query)
-                    .textFieldStyle(.plain).font(.system(size: 12))
-                if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 8).padding(.vertical, 6)
-
             // 扁平 ScrollView（非 List）：行距强制 0，选中块连续贴合；展开/缩进手动管。
             // ScrollViewReader：方向键导航把选中行滚到可视区（镜像上方标签栏做法）。
             ScrollViewReader { proxy in
@@ -421,8 +409,23 @@ private struct SessionTreeView: View {
             }
             }
 
-            // 底部工具条：新建到根（＋ 弹菜单：会话 / 分组）。
             Divider()
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                TextField("搜索会话名称 / IP", text: $searchText)
+                    .textFieldStyle(.plain).font(.system(size: 12))
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .accessibilityLabel("清空搜索")
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+            .padding(.horizontal, 8).padding(.top, 7).padding(.bottom, 2)
+
+            // 底部工具条：新建到根（＋ 弹菜单：会话 / 分组）。
             HStack(spacing: 8) {
                 Menu {
                     Button("新建会话…") { actions.onAddRoot(false) }
@@ -509,7 +512,7 @@ private struct SessionTreeView: View {
                 }
             }
         }
-        appendRows(query.isEmpty ? roots : filtered(roots), parent: nil, depth: 0)
+        appendRows(query.isEmpty ? roots : filtered(roots, matching: query), parent: nil, depth: 0)
         return result
     }
 
@@ -568,15 +571,14 @@ private struct SessionTreeView: View {
     }
 
     /// 过滤树：保留匹配叶子 + 其祖先分组；分组名命中则整组保留。
-    private func filtered(_ nodes: [SessionNode]) -> [SessionNode] {
-        let q = query.lowercased()
-        func match(_ n: SessionNode) -> Bool {
-            n.displayName.lowercased().contains(q) || (n.host?.lowercased().contains(q) ?? false)
+    private func filtered(_ nodes: [SessionNode], matching search: SessionSearch) -> [SessionNode] {
+        func match(_ node: SessionNode) -> Bool {
+            search.matches(name: node.displayName, host: node.host)
         }
         return nodes.compactMap { node -> SessionNode? in
             if let children = node.children {
                 if match(node) { return node }          // 分组名命中 → 整组保留
-                let fc = filtered(children)
+                let fc = filtered(children, matching: search)
                 guard !fc.isEmpty else { return nil }
                 var copy = node
                 copy.children = fc

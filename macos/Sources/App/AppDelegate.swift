@@ -549,6 +549,18 @@ class AppDelegate: NSObject,
 #endif
     }
 
+#if XGHOSTTY
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        for url in urls {
+            if url.isFileURL {
+                _ = application(sender, openFile: url.path)
+            } else if JumpServerOAuth.receive(url) {
+                sender.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+#endif
+
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
         // `-e` makes existing path arguments part of the child command, but
         // AppKit also reports those paths as documents to open. Only consume
