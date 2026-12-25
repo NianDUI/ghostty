@@ -18,7 +18,9 @@ final class JumpOAuthFixture: URLProtocol {
         guard let url = request.url else { fatalError() }
         precondition(url.host == "example.invalid" && url.scheme == "https")
         let auth = request.value(forHTTPHeaderField: "Authorization")
-        let policy = ["idle_lock_time": 15, "max_session_time": 0, "reauth_on_exit": false] as [String: Any]
+        let scenario = request.value(forHTTPHeaderField: "X-Fixture")
+        let policy = ["idle_lock_time": 15, "max_session_time": 0, "reauth_on_exit": scenario == "reauth"] as [String: Any]
+        let version = String(repeating: "a", count: 32)
         var data: [String: Any]
         switch url.path {
         case "/core/auth/oauth2-provider/.well-known/oauth-authorization-server":
@@ -32,7 +34,25 @@ final class JumpOAuthFixture: URLProtocol {
         case "/api/v1/authentication/client-login-session/status":
             precondition(request.value(forHTTPHeaderField: "X-JMS-Client-Login-Session") == "test-receipt")
             precondition(auth == "Bearer test-only")
-            data = ["client_login_policy": policy]
+            data = ["client_login_policy": policy, "client_login_session": ["locked": scenario == "locked"]]
+        case "/api/v1/authentication/client-login-session/lock":
+            precondition(auth == "Bearer test-only" && request.httpMethod == "POST")
+            data = ["client_login_session": ["locked": true], "lock_version": version]
+        case "/api/v1/authentication/client-login-session/unlock":
+            precondition(auth == "Bearer test-only")
+            if request.httpMethod == "GET" {
+                data = ["client_login_session": ["locked": true], "lock_version": version, "has_password": true]
+            } else {
+                guard let stream = request.httpBodyStream else { fatalError() }
+                stream.open()
+                defer { stream.close() }
+                guard let fields = try? JSONSerialization.jsonObject(with: stream) as? [String: String] else {
+                    fatalError("Invalid unlock payload")
+                }
+                precondition(fields["lock_version"] == version)
+                let verified = fields["password"] == "fixture"
+                data = ["client_login_session": ["locked": !verified], "verified": verified]
+            }
         case "/api/v1/users/profile":
             precondition(auth == "Bearer test-only" && request.value(forHTTPHeaderField: "X-JMS-ORG") == "test-org")
             data = ["id": "test"]
@@ -90,12 +110,42 @@ final class JumpOAuthFixture: URLProtocol {
         precondition(fresh)
         rotated.logout()
         precondition(keychain.read() == nil)
+        snapshot["started"] = Date().addingTimeInterval(-1800).timeIntervalSinceReferenceDate
         snapshot["lastActivity"] = Date.distantPast.timeIntervalSinceReferenceDate
         keychain.write(try JSONSerialization.data(withJSONObject: snapshot))
         let timedOut = JumpServerOAuth(site: origin, configuration: config, storage: keychain)
+        timedOut.systemIdle = { 0 }
         let permitted = try await timedOut.restore { fatalError() }
-        precondition(!permitted && keychain.read() == nil)
-        timedOut.logout()
+        precondition(permitted && !timedOut.locked)
+        timedOut.systemIdle = { 901 }
+        let blocked = try? await timedOut.api("/api/v1/users/profile/", org: "test-org", body: nil)
+        precondition(blocked == nil && timedOut.locked && keychain.read() != nil)
+        timedOut.logout(forget: false)
+        let locked = JumpServerOAuth(site: origin, configuration: config, storage: keychain)
+        locked.systemIdle = { 0 }
+        let resumed = try await locked.restore { fatalError() }
+        precondition(resumed && locked.locked)
+        try? await locked.unlock(password: "wrong")
+        precondition(locked.locked)
+        try await locked.unlock(password: "fixture")
+        precondition(!locked.locked)
+        _ = try await locked.api("/api/v1/users/profile/", org: "test-org", body: nil)
+        locked.logout()
+        precondition(keychain.read() == nil)
+        for scenario in ["locked", "reauth"] {
+            keychain.write(saved)
+            config.httpAdditionalHeaders = ["X-Fixture": scenario]
+            let client = JumpServerOAuth(site: origin, configuration: config, storage: keychain)
+            let restored = try await client.restore { fatalError() }
+            if scenario == "locked" {
+                precondition(restored && client.locked && keychain.read() != nil)
+                try await client.unlock(password: "fixture")
+                precondition(!client.locked)
+            } else {
+                precondition(!restored && keychain.read() == nil)
+            }
+            client.logout()
+        }
         let afterLogout = try? await auth.api("/api/v1/users/profile/", org: nil, body: nil)
         precondition(afterLogout == nil)
     }

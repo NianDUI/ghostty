@@ -1,4 +1,5 @@
 #if XGHOSTTY
+import Network
 import SwiftUI
 
 enum JumpAccountMode { case automatic, temporary, remember }
@@ -123,6 +124,9 @@ final class JumpSite: ObservableObject, Identifiable {
     @Published var transferEnabled: Bool {
         didSet { defaults.set(transferEnabled, forKey: "jms.transfer." + id) }
     }
+    @Published var showIP: Bool {
+        didSet { defaults.set(showIP, forKey: "jms.showIP." + id) }
+    }
     @Published var logEnabled: Bool {
         didSet { defaults.set(logEnabled, forKey: "jms.log." + id) }
     }
@@ -135,6 +139,7 @@ final class JumpSite: ObservableObject, Identifiable {
         self.id = id
         self.defaults = defaults
         transferEnabled = defaults.bool(forKey: "jms.transfer." + id)
+        showIP = defaults.bool(forKey: "jms.showIP." + id)
         logEnabled = defaults.bool(forKey: "jms.log." + id)
     }
 
@@ -149,7 +154,53 @@ final class JumpSite: ObservableObject, Identifiable {
     private var triedRestore = false
     @Published private(set) var restoring = false
     @Published private(set) var canRetryRestore = false
-    var signingIn: Bool { client != nil && profile == nil }
+    private var retry: Task<Void, Never>?
+    @Published private(set) var locked = false
+    var signingIn: Bool { client != nil && profile == nil && !locked }
+
+    private func observeLock(_ oauth: JumpServerOAuth) {
+        oauth.onLock = { [weak self, weak oauth] in
+            guard let self, let oauth, self.client?.oauth === oauth else { return }
+            self.clearTree()
+            self.profile = nil
+            self.organizations = []
+            self.org = nil
+            self.locked = true
+            self.message = "站点已锁定，请使用客户端锁屏密码解锁。"
+        }
+        if oauth.locked { oauth.onLock?() }
+    }
+
+    func unlock(password: String) async throws {
+        guard let client, let oauth = client.oauth, locked else { throw CancellationError() }
+        do {
+            try await oauth.unlock(password: password)
+            guard self.client === client else { throw CancellationError() }
+            locked = false
+            message = ""
+            try await authenticate()
+        } catch {
+            guard self.client === client else { throw CancellationError() }
+            if error is JumpSessionExpired {
+                expirationHandler(oauth)()
+            } else if !oauth.locked {
+                oauth.logout(forget: false)
+                self.client = nil
+                scheduleRetry()
+            }
+            throw error
+        }
+    }
+
+    private func scheduleRetry() {
+        canRetryRestore = true
+        message = "暂时无法连接站点，将自动重试恢复登录。"
+        retry?.cancel()
+        retry = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+            await self?.retryRestore()
+        }
+    }
 
     func retryRestore() async {
         guard canRetryRestore, !restoring else { return }
@@ -174,13 +225,14 @@ final class JumpSite: ObservableObject, Identifiable {
                     return
                 }
                 self.client = candidate
-                try await authenticate()
+                observeLock(oauth)
+                if !locked { try await authenticate() }
             } catch {
+                if self.client === candidate && oauth.locked { return }
                 if self.client === candidate { self.client = nil }
-                oauth.logout(forget: false)
+                oauth.logout(forget: !Task.isCancelled && error is JumpSessionExpired)
                 guard !Task.isCancelled else { return }
-                canRetryRestore = error is URLError
-                message = canRetryRestore ? "暂时无法连接站点，联网后可重试恢复登录。" : "无法恢复登录，请重新授权。"
+                if error is URLError { scheduleRetry() } else { message = "无法恢复登录，请重新授权。" }
             }
         }
         restoration = task
@@ -205,6 +257,7 @@ final class JumpSite: ObservableObject, Identifiable {
         triedRestore = true
         logout()
         client = try JumpServerClient(address: id, systemBrowser: systemBrowser)
+        if let oauth = client?.oauth { observeLock(oauth) }
     }
 
     private func clearTree() {
@@ -213,9 +266,31 @@ final class JumpSite: ObservableObject, Identifiable {
         inventory = []
         byID = [:]
         disclosure = Disclosure()
+        orders = [:]
         loading = []
         message = ""
         busy = false
+    }
+
+    private var orderKey: String { "jms.order." + id }
+    @Published private var orders: [String: [String]] = [:]
+
+    func ordered<Item: Identifiable>(_ items: [Item], in list: String) -> [Item] where Item.ID == String {
+        guard let order = orders[list] else { return items }
+        let ranks = Dictionary(order.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
+        return items.sorted { (ranks[$0.id] ?? Int.max) < (ranks[$1.id] ?? Int.max) }
+    }
+
+    func move(_ source: String, relativeTo target: String, after: Bool, in list: String, ids: [String]) {
+        guard let scope = disclosureScope, source != target, ids.contains(source) else { return }
+        var updated = ids.filter { $0 != source }
+        guard let index = updated.firstIndex(of: target) else { return }
+        updated.insert(source, at: index + (after ? 1 : 0))
+        guard updated != ids else { return }
+        orders[list] = updated
+        var saved = defaults.dictionary(forKey: orderKey) ?? [:]
+        saved[scope] = orders
+        defaults.set(saved, forKey: orderKey)
     }
 
     private var disclosureKey: String { "jms.disclosure." + id }
@@ -241,6 +316,7 @@ final class JumpSite: ObservableObject, Identifiable {
 
     func forgetDisclosure() {
         defaults.removeObject(forKey: disclosureKey)
+        defaults.removeObject(forKey: orderKey)
     }
 
     // The site is a disclosure container, not a remote asset folder.
@@ -260,6 +336,9 @@ final class JumpSite: ObservableObject, Identifiable {
     }
 
     func logout() {
+        retry?.cancel()
+        canRetryRestore = false
+        locked = false
         restoration?.cancel()
         clearTree()
         profile = nil
@@ -277,7 +356,7 @@ final class JumpSite: ObservableObject, Identifiable {
         let choices = (try? await client.organizations()) ?? []
         let current = try? await client.currentOrganization()
         try Task.checkCancellation()
-        guard self.client === client else { throw CancellationError() }
+        guard self.client === client, !locked else { throw CancellationError() }
         organizations = choices
         let saved = defaults.string(forKey: "jms.org." + id + "." + identity.id)
         org = choices.first { $0.id == saved }?.id
@@ -299,6 +378,9 @@ final class JumpSite: ObservableObject, Identifiable {
         clearTree()
         guard let client, let profile else { return }
         restoreDisclosure()
+        if let scope = disclosureScope {
+            orders = defaults.dictionary(forKey: orderKey)?[scope] as? [String: [String]] ?? [:]
+        }
         let version = generation
         busy = true
         defer { if version == generation { busy = false } }
@@ -353,18 +435,47 @@ final class JumpSite: ObservableObject, Identifiable {
         }
     }
 
-    func group(_ key: String) async throws -> [Asset] {
+    private func loadFolders(_ key: String, recursive: Bool) async throws -> Set<String> {
+        let version = generation
         var pending = [key]
         var visited = Set<String>()
-        var found = Set<String>()
         while let next = pending.popLast() {
             guard visited.insert(next).inserted else { continue }
+            try Task.checkCancellation()
             try await loadBranch(next)
-            guard let branch = branches[next] else { throw CancellationError() }
-            pending += branch.folders.map(\.id)
-            found.formUnion(branch.assetIDs)
+            guard generation == version, let branch = branches[next] else { throw CancellationError() }
+            if recursive { pending += branch.folders.map(\.id) }
         }
-        return inventory.filter { found.contains($0.id) && $0.isActive != false }
+        return visited
+    }
+
+    func expand(_ key: String, recursive: Bool) async throws {
+        let version = generation
+        let keys = try await loadFolders(key, recursive: recursive)
+        guard version == generation, !Task.isCancelled else { throw CancellationError() }
+        disclosure.expanded.formUnion(keys)
+        saveDisclosure()
+    }
+
+    func group(_ key: String, recursive: Bool = true) async throws -> [Asset] {
+        let version = generation
+        let keys = try await loadFolders(key, recursive: recursive)
+        guard version == generation, !Task.isCancelled else { throw CancellationError() }
+        let found = Set(keys.flatMap { branches[$0]?.assetIDs ?? [] })
+        return inventory.filter { found.contains($0.id) }
+    }
+
+    func displayName(_ asset: Asset) -> String {
+        guard showIP, !asset.address.isEmpty, asset.address != asset.name else { return asset.name }
+        return asset.address + "（" + asset.name + "）"
+    }
+
+    static func ipList(_ assets: [Asset]) -> String {
+        assets.compactMap { asset -> String? in
+            let address = asset.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard IPv4Address(address) != nil || IPv6Address(address) != nil else { return nil }
+            return address
+        }.joined(separator: "\n")
     }
 
     // Keep commands out of workspace references and connection arguments. A temporary
@@ -553,6 +664,7 @@ final class JumpServerSession: ObservableObject {
         site.forgetCommands()
         JumpServerKeychain(origin: site.id).write(nil)
         site.transferEnabled = false
+        site.showIP = false
         site.logEnabled = false
         sites.removeAll { $0 === site }
         parents.removeValue(forKey: site.id)

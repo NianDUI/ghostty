@@ -142,20 +142,23 @@ private struct SessionDisplayTitles {
 }
 
 /// 拖拽落点相对目标行的位置：之前（同级）/ 之后（同级）/ 移入（仅分组）。
-private enum DropPosition { case before, after, into }
+enum DropPosition { case before, after, into }
 
 /// 会话树行拖拽落点代理：按落点在行内的纵向位置判定 before/after/into，驱动插入线 / 移入高亮。
-private struct TreeDropDelegate: DropDelegate {
-    let targetID: UUID
+struct TreeDropDelegate<ID: Equatable>: DropDelegate {
+    let targetID: ID
     let acceptsChildren: Bool
-    let allowed: Bool
+    let allowed: (ID) -> Bool
     let rowHeight: CGFloat
-    @Binding var dragging: UUID?
-    @Binding var dropTargetId: UUID?
+    @Binding var dragging: ID?
+    @Binding var dropTargetId: ID?
     @Binding var dropPosition: DropPosition
-    let onDrop: (UUID, DropPosition) -> Void
+    let onDrop: (ID, DropPosition) -> Void
 
-    func validateDrop(info: DropInfo) -> Bool { allowed && dragging != nil && dragging != targetID }
+    func validateDrop(info: DropInfo) -> Bool {
+        guard let dragging, dragging != targetID else { return false }
+        return allowed(dragging)
+    }
 
     /// 上 30% = 之前；下 30% = 之后；中间 40% → 分组移入、会话视为之后。
     private func position(_ info: DropInfo) -> DropPosition {
@@ -180,14 +183,14 @@ private struct TreeDropDelegate: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         let pos = position(info)
         defer { dragging = nil; dropTargetId = nil }
-        guard allowed, let dragging, dragging != targetID else { return false }
+        guard let dragging, dragging != targetID, allowed(dragging) else { return false }
         onDrop(dragging, pos)
         return true
     }
 }
 
 private struct SiteHeaderDrag: ViewModifier {
-    let delegate: TreeDropDelegate
+    let delegate: TreeDropDelegate<UUID>
     let hint: DropPosition?
     let enabled: Bool
 
@@ -351,13 +354,13 @@ private struct SessionTreeRow: Identifiable {
     var id: UUID { node.id }
 }
 
-private enum SidebarRow {
-    case local(SessionTreeRow, Int)
+private enum SidebarSection {
+    case local(UUID, [(row: SessionTreeRow, index: Int)])
     case site(JumpSite, Int, UUID?, Int)
 
     @MainActor var id: UUID {
         switch self {
-        case .local(let row, _): return row.id
+        case .local(let id, _): return id
         case .site(let site, _, _, _): return site.rowID
         }
     }
@@ -380,6 +383,7 @@ private struct SessionTreeView: View {
 
     @State private var searchText = ""
     private var query: SessionSearch { SessionSearch(searchText) }
+    @State private var draggingJumpRow: JumpDragRow?
     @State private var dragging: UUID?               // 正在拖拽的节点
     @State private var dropTargetId: UUID?           // 当前拖拽落点行
     @State private var dropPosition: DropPosition = .into  // 落点相对位置
@@ -390,13 +394,19 @@ private struct SessionTreeView: View {
             // ScrollViewReader：方向键导航把选中行滚到可视区（镜像上方标签栏做法）。
             ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(sidebarRows, id: \.id) { item in
-                        switch item {
+                // A site can be thousands of points tall. Keep it out of the height
+                // estimates for the uniform local rows when the split divider moves.
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(sidebarSections, id: \.id) { section in
+                        switch section {
                         case .site(let site, let slot, let parent, let depth):
                             siteRow(site, slot: slot, parent: parent, depth: depth)
-                        case .local(let row, let index):
-                            localRow(row, index: index)
+                        case .local(_, let rows):
+                            LazyVStack(alignment: .leading, spacing: 2) {
+                                ForEach(rows, id: \.row.id) { item in
+                                    localRow(item.row, index: item.index)
+                                }
+                            }
                         }
                     }
                 }
@@ -430,6 +440,7 @@ private struct SessionTreeView: View {
                 Menu {
                     Button("新建会话…") { actions.onAddRoot(false) }
                     Button("新建分组…") { actions.onAddRoot(true) }
+                    Button("添加 JumpServer 站点…") { actions.onJumpServer() }
                     Button("粘贴到根") { actions.onPasteRoot() }
                         .disabled(!canPaste)
                     Divider()
@@ -483,7 +494,7 @@ private struct SessionTreeView: View {
     }
 
     /// 当前可见行（扁平 + 层级）：无搜索按 expandedIds 折叠，有搜索过滤树并全展开。
-    private var sidebarRows: [SidebarRow] {
+    private var sidebarSections: [SidebarSection] {
         var groups = Set<UUID>()
         func collectGroups(_ nodes: [SessionNode]) {
             for node in nodes {
@@ -496,33 +507,47 @@ private struct SessionTreeView: View {
         // Search all sites even when a containing local folder is collapsed or filtered out.
         if query.isEmpty && !jumpSession.sites.isEmpty { collectGroups(roots) }
         let sites = Dictionary(grouping: jumpSession.sites) { jumpSession.parent(of: $0, groups: groups) }
-        var result: [SidebarRow] = []
+        var result: [SidebarSection] = []
+        var local: [(row: SessionTreeRow, index: Int)] = []
+        func flushLocal() {
+            guard let first = local.first else { return }
+            result.append(.local(first.row.id, local))
+            local = []
+        }
         func appendRows(_ nodes: [SessionNode], parent: UUID?, depth: Int) {
             let ordered = sortByName
                 ? nodes.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
                 : nodes
             let slots = Dictionary(grouping: sites[parent] ?? []) { jumpSession.slot($0, roots: nodes.count) }
             for index in 0...ordered.count {
-                for site in slots[index] ?? [] { result.append(.site(site, index, parent, depth)) }
+                for site in slots[index] ?? [] {
+                    flushLocal()
+                    result.append(.site(site, index, parent, depth))
+                }
                 guard index < ordered.count else { break }
                 let node = ordered[index]
-                result.append(.local(SessionTreeRow(parent: parent, node: node, depth: depth), index))
+                local.append((SessionTreeRow(parent: parent, node: node, depth: depth), index))
                 if let children = node.children, !query.isEmpty || expandedIds.contains(node.id) {
                     appendRows(children, parent: node.id, depth: depth + 1)
                 }
             }
         }
         appendRows(query.isEmpty ? roots : filtered(roots, matching: query), parent: nil, depth: 0)
+        flushLocal()
         return result
     }
 
-    private var draggedSite: JumpSite? {
-        jumpSession.sites.first { $0.rowID == dragging }
+    private func isSite(_ id: UUID) -> Bool {
+        jumpSession.sites.contains { $0.rowID == id }
+    }
+
+    private func acceptsLocalDrop(_ id: UUID) -> Bool {
+        query.isEmpty || !isSite(id)
     }
 
     private func siteRow(_ site: JumpSite, slot: Int, parent: UUID?, depth: Int) -> some View {
         let delegate = TreeDropDelegate(
-            targetID: site.rowID, acceptsChildren: false, allowed: draggedSite != nil,
+            targetID: site.rowID, acceptsChildren: false, allowed: isSite,
             rowHeight: 25, dragging: $dragging, dropTargetId: $dropTargetId, dropPosition: $dropPosition
         ) { id, pos in
             guard let source = jumpSession.sites.first(where: { $0.rowID == id }) else { return }
@@ -531,7 +556,7 @@ private struct SessionTreeView: View {
         let modifier = SiteHeaderDrag(delegate: delegate, hint: dropTargetId == site.rowID ? dropPosition : nil,
                                       enabled: query.isEmpty)
         return JumpSiteTree(headerModifier: modifier, site: site, query: query, actions: jumpActions,
-                            depth: depth, below: parent != nil || slot > 0) {
+                            depth: depth, below: parent != nil || slot > 0, dragging: $draggingJumpRow) {
             jumpSession.place(site, at: parent != nil || slot > 0 ? 0 : Int.max)
         }
     }
@@ -539,7 +564,7 @@ private struct SessionTreeView: View {
     private func localRow(_ row: SessionTreeRow, index: Int) -> some View {
         let delegate = TreeDropDelegate(
             targetID: row.id, acceptsChildren: row.node.isGroup,
-            allowed: draggedSite == nil || query.isEmpty,
+            allowed: acceptsLocalDrop,
             rowHeight: query.isEmpty ? 25 : 34, dragging: $dragging,
             dropTargetId: $dropTargetId, dropPosition: $dropPosition
         ) { id, pos in
@@ -1935,6 +1960,8 @@ class XGhosttyConsoleController: NSWindowController {
             }
             return
         }
+        // Ordinary launches defer OAuth and inventory requests until the site is opened.
+        // Workspace entries below resume only the sites they actually reference.
         let layout = layoutStore.layout
         let entries = layout.lastEntries ?? (layout.lastSessionIds ?? []).map(WorkspaceEntry.session)
         if XGhosttyConsoleController.all.isEmpty, layout.restoreLastSession == true, !entries.isEmpty {
@@ -1991,6 +2018,11 @@ class XGhosttyConsoleController: NSWindowController {
                 self.tabs[$0]?.jumpReference?.target == target && self.tabs[$0]?.exited == false
             }) else { return }
             self.select(id)
+        }, close: { [weak self] target in
+            guard let self else { return }
+            for id in self.tabOrder where self.tabs[id]?.jumpReference?.target == target {
+                self.closeTab(id)
+            }
         }, opened: Set(tabs.values.filter { !$0.exited }.compactMap { $0.jumpReference?.target }),
            connected: Set(tabs.values.filter { $0.connected && !$0.exited }.compactMap { $0.jumpReference?.target }))
     }

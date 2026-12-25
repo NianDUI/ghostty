@@ -1,5 +1,6 @@
 #if XGHOSTTY
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 private struct LoginBrowser: NSViewRepresentable {
@@ -14,6 +15,8 @@ struct JumpServerView: View {
     let onClose: () -> Void
     @State private var login: JumpSite?
     @State private var loginClient: JumpServerClient?
+    @State private var lockedSite: JumpSite?
+    @FocusState private var addressFocused: Bool
     @State private var address = ""
     @State private var message = ""
     private enum LoginMode { case external, system, embedded }
@@ -28,7 +31,12 @@ struct JumpServerView: View {
                 Button("关闭", action: onClose).keyboardShortcut(.cancelAction)
             }
             Divider()
-            if let login, let client = loginClient {
+            if let lockedSite {
+                JumpUnlockView(site: lockedSite, onClose: onClose) {
+                    self.lockedSite = nil
+                    start(lockedSite)
+                }
+            } else if let login, let client = loginClient {
                 Text(login.id).foregroundStyle(.secondary)
                 if client.oauth != nil {
                     Spacer()
@@ -69,13 +77,9 @@ struct JumpServerView: View {
             } else {
                 HStack {
                     TextField("https://jms.example.com", text: $address)
-                    Button("添加站点") {
-                        do {
-                            let site = try session.add(address)
-                            address = ""
-                            if site.profile == nil { connect(site) }
-                        } catch { message = JumpServerError.describe(error) }
-                    }.disabled(address.isEmpty)
+                        .focused($addressFocused)
+                        .onSubmit(addSite)
+                    Button("添加站点", action: addSite).disabled(address.isEmpty)
                 }
                 ScrollView {
                     ForEach(session.sites) { site in
@@ -91,17 +95,35 @@ struct JumpServerView: View {
         }
         .padding(20)
         .frame(width: 800, height: 550)
-        .onAppear { if let requiredSite, login == nil { start(requiredSite) } }
+        .onAppear {
+            guard let requiredSite else { addressFocused = true; return }
+            guard login == nil else { return }
+            if requiredSite.locked { lockedSite = requiredSite } else { start(requiredSite) }
+        }
         .onDisappear {
             job?.cancel()
-            if let login, login.client === loginClient, login.profile == nil { login.logout() }
+            if let login, login.client === loginClient, login.profile == nil, !login.locked { login.logout() }
         }
+    }
+
+    private func addSite() {
+        guard !address.isEmpty else { return }
+        do {
+            let site = try session.add(address)
+            address = ""
+            message = ""
+            if site.profile == nil { connect(site) }
+        } catch { message = JumpServerError.describe(error) }
     }
 
     private func connect(_ site: JumpSite) {
         Task { @MainActor in
             if site.canRetryRestore { await site.retryRestore() } else { await site.resume() }
-            if site.profile == nil, !site.signingIn, !site.canRetryRestore { start(site) }
+            if site.locked {
+                lockedSite = site
+            } else if site.profile == nil, !site.signingIn, !site.canRetryRestore {
+                start(site)
+            }
         }
     }
 
@@ -154,12 +176,54 @@ struct JumpServerView: View {
             }
             try await oauth.login(window: window, external: mode == .external, expired: site.expirationHandler(oauth))
         }
+        if site.locked {
+            lockedSite = site
+            login = nil
+            loginClient = nil
+            return
+        }
         try await site.authenticate()
         site.setShown(true)
         try Task.checkCancellation()
         login = nil
         loginClient = nil
         onClose()
+    }
+}
+
+private struct JumpUnlockView: View {
+    @ObservedObject var site: JumpSite
+    let onClose, login: () -> Void
+    @State private var password = ""
+    @State private var message = ""
+    @State private var working = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text(site.label).font(.headline)
+            if site.locked {
+                SecureField("JumpServer 客户端锁屏密码", text: $password)
+                    .onSubmit(unlock)
+                Button("解锁", action: unlock).disabled(password.isEmpty || working)
+            }
+            if !message.isEmpty { Text(message).foregroundStyle(.red) }
+            Button("重新授权", action: login).disabled(working)
+        }.frame(width: 340).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func unlock() {
+        guard !working, !password.isEmpty else { return }
+        working = true
+        let value = password
+        password = ""
+        Task { @MainActor in
+            defer { working = false }
+            do {
+                try await site.unlock(password: value)
+                site.setShown(true)
+                onClose()
+            } catch { message = JumpServerError.describe(error) }
+        }
     }
 }
 
@@ -174,7 +238,8 @@ private struct JumpSiteSettings: View {
                 Text(site.label).font(.headline)
                 Text(site.profile == nil ? "未连接" : site.username).foregroundStyle(.secondary)
                 Spacer()
-                if site.profile != nil {
+                if site.locked { Button("解锁", action: login) }
+                if site.profile != nil || site.locked {
                     Button("退出登录") { site.logout() }
                 } else {
                     Button(site.restoring ? "恢复中…" : (site.signingIn ? "授权中…" : "连接"), action: login)
@@ -194,6 +259,7 @@ private struct JumpSiteSettings: View {
                     ForEach(site.organizations) { Text($0.name).tag($0.id) }
                 }.disabled(site.busy)
             }
+            Toggle("会话列表显示 IP（会话名称）", isOn: $site.showIP)
             Toggle("允许终端文件传输（需同时授权上传和下载）", isOn: $site.transferEnabled)
             Toggle("允许本地会话日志（仍需开启全局日志）", isOn: $site.logEnabled)
             Text("请确认组织允许本地留存、网关支持传输审计后再启用。设置仅对新连接生效。")
@@ -266,8 +332,17 @@ struct JumpTreeActions {
     let select: (Set<JumpTarget>) -> Void
     let open: ([JumpTarget], JumpAccountMode) -> Void
     let editCommands: (JumpSite, JumpSite.Asset) -> Void
-    let focus: (JumpTarget) -> Void
+    let focus, close: (JumpTarget) -> Void
     let opened, connected: Set<JumpTarget>
+}
+
+private extension UTType {
+    static let jumpServerRow = UTType(exportedAs: "top.niandui.xghostty.jump-row", conformingTo: .data)
+}
+
+struct JumpDragRow: Equatable {
+    let list, id: String
+    let generation: UUID
 }
 
 struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
@@ -277,12 +352,53 @@ struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
     let actions: JumpTreeActions
     let depth: Int
     let below: Bool
+    @Binding var dragging: JumpDragRow?
     let moveSite: () -> Void
     private var selected: Set<String> {
         Set(actions.selection.filter { $0.site == site.id }.map(\.asset))
     }
 
+    @State private var dropTarget: JumpDragRow?
+    @State private var position = DropPosition.before
+
+    @ViewBuilder
+    private func reorderable<Content: View>(_ row: Content, id: String, list: String, ids: [String]) -> some View {
+        if query.isEmpty && !actions.sortByName && ids.count > 1 {
+            let target = JumpDragRow(list: list, id: id, generation: site.generation)
+            let accepts: (JumpDragRow) -> Bool = { $0.list == list && $0.generation == site.generation }
+            let delegate = TreeDropDelegate(
+                targetID: target, acceptsChildren: false,
+                allowed: accepts,
+                rowHeight: 25, dragging: $dragging, dropTargetId: $dropTarget, dropPosition: $position
+            ) { source, placement in
+                site.move(source.id, relativeTo: id, after: placement == .after, in: list, ids: ids)
+            }
+            row.contentShape(Rectangle()).overlay(alignment: position == .before ? .top : .bottom) {
+                if dropTarget == target {
+                    Rectangle().fill(Color.accentColor).frame(height: 2).allowsHitTesting(false)
+                }
+            }
+            .onDrag {
+                dragging = target
+                let provider = NSItemProvider()
+                let marker = Data(site.rowID.uuidString.utf8)
+                provider.registerDataRepresentation(for: .jumpServerRow, visibility: .all) { complete in
+                    complete(marker, nil)
+                    return nil
+                }
+                return provider
+            }
+            .onDrop(of: [.jumpServerRow], delegate: delegate)
+        } else {
+            row
+        }
+    }
+
+    @State private var selectionAnchor: String?
+    @State private var notice = ""
+
     private func clearSelection() {
+        selectionAnchor = nil
         if !selected.isEmpty { actions.select([]) }
     }
 
@@ -335,6 +451,12 @@ struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
             .padding(.leading, depth == 0 ? 0 : CGFloat(depth) * 14 + 6)
             .contentShape(Rectangle())
             .contextMenu {
+                Toggle("显示 IP（会话名称）", isOn: $site.showIP)
+                if site.profile != nil {
+                    Button("复制全部 IP") { copyIPs(site.inventory) }
+                        .disabled(site.busy || groupTask != nil)
+                    Divider()
+                }
                 Button("站点与文件传输设置…") { actions.login(nil) }
                 Button(below ? "移到本地会话上方" : "移到本地会话下方", action: moveSite)
             }
@@ -346,7 +468,7 @@ struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
                 if site.canRetryRestore {
                     Button("重试恢复登录", action: toggleSite)
                 } else if site.profile == nil && !site.signingIn && !site.restoring {
-                    Button("重新授权", action: toggleSite)
+                    Button(site.locked ? "解锁" : "重新授权", action: toggleSite)
                 }
                 if site.profile != nil { Button("重新登录") { actions.login(site) } }
             }
@@ -354,27 +476,38 @@ struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
                 if selected.count > 1 {
                     HStack {
                         Button("打开选中 \(selected.count) 项") {
-                            open(site.inventory.filter { selected.contains($0.id) })
+                            open(selectedAssets)
                         }
+                        Button("复制 IP") { copyIPs(selectedAssets) }
                         Button("清空", action: clearSelection)
                     }.foregroundStyle(Color.accentColor).padding(.leading, 28 + CGFloat(depth) * 14)
                 }
                 if query.isEmpty {
                     folderLabel("全部资产 (\(site.inventory.count))", depth: 0,
                                 expanded: site.disclosure.allAssets) { site.toggleAllAssets() }
-                    if site.disclosure.allAssets { rows(site.inventory, depth: 1) }
+                    .contextMenu {
+                        Button("打开全部会话") { open(site.inventory) }
+                        Button("复制全部 IP") { copyIPs(site.inventory) }.disabled(groupTask != nil)
+                    }
+                    if site.disclosure.allAssets { rows(site.inventory, depth: 1, list: "all") }
                     branch("", ancestors: [])
                 } else {
                     rows(site.inventory.filter {
                         query.matches(name: $0.name, host: $0.address)
-                    }, depth: 0)
+                    }, depth: 0, list: "search")
                 }
             }
         }
         .buttonStyle(.plain)
         .onDisappear { groupTask?.cancel() }
         .onChange(of: query) { _ in clearSelection() }
-        .onChange(of: site.generation) { _ in clearSelection() }
+        .onChange(of: site.generation) { _ in
+            groupTask?.cancel()
+            clearSelection()
+        }
+        .alert(notice, isPresented: Binding(get: { !notice.isEmpty }, set: { if !$0 { notice = "" } })) {
+            Button("好", role: .cancel) {}
+        }
     }
 
     private func folderLabel(_ name: String, depth: Int, expanded: Bool,
@@ -387,28 +520,40 @@ struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
 
     private func branch(_ key: String, ancestors: Set<String>) -> AnyView {
         guard !ancestors.contains(key), let branch = site.branches[key] else { return AnyView(EmptyView()) }
+        let list = "folders." + key
         let folders = actions.sortByName ? branch.folders.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-        } : branch.folders
+        } : site.ordered(branch.folders, in: list)
+        let ids = folders.map(\.id)
         return AnyView(VStack(alignment: .leading, spacing: 2) {
             ForEach(folders) { folder in
-                folderLabel(folder.name, depth: ancestors.count, expanded: site.disclosure.expanded.contains(folder.id)) {
+                let label = folderLabel(folder.name, depth: ancestors.count, expanded: site.disclosure.expanded.contains(folder.id)) {
                     site.toggle(folder.id, collapseDescendants: actions.collapseDescendants)
                 }
                 .contextMenu {
+                    Button("打开本级会话") {
+                        runGroupAction { open(try await site.group(folder.id, recursive: false)) }
+                    }.disabled(groupTask != nil)
                     Button("打开全部会话") {
-                        groupTask = Task { @MainActor in
-                            defer { groupTask = nil }
-                            do {
-                                let assets = try await site.group(folder.id)
-                                try Task.checkCancellation()
-                                open(assets)
-                            } catch is CancellationError {
-                                return
-                            } catch { site.message = JumpServerError.describe(error) }
-                        }
+                        runGroupAction { open(try await site.group(folder.id)) }
+                    }.disabled(groupTask != nil)
+                    Divider()
+                    Button("展开本级") {
+                        runGroupAction { try await site.expand(folder.id, recursive: false) }
+                    }.disabled(groupTask != nil)
+                    Button("展开全部子组") {
+                        runGroupAction { try await site.expand(folder.id, recursive: true) }
+                    }.disabled(groupTask != nil)
+                    Button("折叠全部子组") {
+                        site.toggle(folder.id, collapseDescendants: true)
+                    }.disabled(groupTask != nil || !site.disclosure.expanded.contains(folder.id))
+                    Divider()
+                    Button("复制名称") { copyText(folder.name) }
+                    Button("复制全部 IP") {
+                        runGroupAction { copyIPs(try await site.group(folder.id)) }
                     }.disabled(groupTask != nil)
                 }
+                reorderable(label, id: folder.id, list: list, ids: ids)
                 if site.disclosure.expanded.contains(folder.id) {
                     if site.branches[folder.id] == nil {
                         Color.clear.frame(height: 0).task(id: site.generation) { await site.loadExpanded(folder.id) }
@@ -417,55 +562,114 @@ struct JumpSiteTree<HeaderModifier: ViewModifier>: View {
                     }
                 }
             }
-            if !branch.assetIDs.isEmpty { rows(branch.assetIDs.compactMap(site.asset), depth: ancestors.count) }
+            if !branch.assetIDs.isEmpty { rows(branch.assetIDs.compactMap(site.asset), depth: ancestors.count, list: "assets." + key) }
         })
+    }
+
+    private var selectedAssets: [JumpSite.Asset] {
+        let ids = selected
+        return site.inventory.filter { ids.contains($0.id) }
+    }
+
+    private func runGroupAction(_ action: @escaping @MainActor () async throws -> Void) {
+        guard groupTask == nil else { return }
+        groupTask = Task { @MainActor in
+            defer { groupTask = nil }
+            do {
+                try await action()
+            } catch is CancellationError {
+                return
+            } catch { notice = JumpServerError.describe(error) }
+        }
+    }
+
+    private func copyText(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func copyIPs(_ assets: [JumpSite.Asset]) {
+        let text = JumpSite.ipList(assets)
+        guard !text.isEmpty else {
+            notice = "没有可复制的 IP 地址。"
+            return
+        }
+        copyText(text)
     }
 
     private func open(_ assets: [JumpSite.Asset]) {
         let targets = assets.filter { $0.isActive != false }.map(site.target)
-        guard !targets.isEmpty else { return }
+        guard !targets.isEmpty else { notice = "没有可打开的会话。"; return }
         actions.open(targets, .automatic)
     }
 
-    private func rows(_ assets: [JumpSite.Asset], depth: Int) -> some View {
+    private func select(_ asset: JumpSite.Asset, in ordered: [JumpSite.Asset]) {
+        let target = site.target(asset)
+        let flags = NSEvent.modifierFlags
+        if flags.contains(.shift), let anchor = selectionAnchor, selected.contains(anchor),
+           let start = ordered.firstIndex(where: { $0.id == anchor }),
+           let end = ordered.firstIndex(where: { $0.id == asset.id }) {
+            actions.select(Set(ordered[min(start, end)...max(start, end)].map(site.target)))
+            return
+        }
+        selectionAnchor = asset.id
+        if flags.contains(.command) {
+            var next = actions.selection.filter { $0.site == site.id }
+            if !next.insert(target).inserted { next.remove(target) }
+            actions.select(next)
+        } else { actions.select([target]) }
+    }
+
+    private func rows(_ assets: [JumpSite.Asset], depth: Int, list: String) -> some View {
         let selected = self.selected
         let ordered = actions.sortByName ? assets.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-        } : assets
+        } : site.ordered(assets, in: list)
+        let ids = ordered.map(\.id)
         return LazyVStack(alignment: .leading, spacing: 2) {
             ForEach(Array(ordered.enumerated()), id: \.element.id) { index, asset in
                 let target = site.target(asset)
                 let opened = actions.opened.contains(target)
                 let prefix = actions.numberSessions && query.isEmpty
                     ? formattedSessionNumber(index + 1, total: ordered.count) + ". " : ""
-                SessionTreeLabel(depth: self.depth + depth + 1, displayTitle: prefix + asset.name,
-                                 host: query.isEmpty || asset.name == asset.address ? nil : asset.address,
+                let label = SessionTreeLabel(depth: self.depth + depth + 1, displayTitle: prefix + site.displayName(asset),
+                                 host: site.showIP || query.isEmpty || asset.name == asset.address ? nil : asset.address,
                                  isGroup: false, isExpanded: false, isConnected: actions.connected.contains(target),
                                  isSelected: selected.contains(asset.id), toggle: {})
                 .contentShape(Rectangle())
                 .simultaneousGesture(TapGesture(count: 2).onEnded {
+                    guard asset.isActive != false else { return }
                     actions.open([target], NSEvent.modifierFlags.contains(.option) ? .temporary : .automatic)
                 })
                 .simultaneousGesture(TapGesture(count: 1).onEnded {
-                    if NSEvent.modifierFlags.contains(.command) {
-                        var next = actions.selection.filter { $0.site == site.id }
-                        if !next.insert(target).inserted { next.remove(target) }
-                        actions.select(next)
-                    } else { actions.select([target]) }
+                    select(asset, in: ordered)
                 })
                 .contextMenu {
-                    Button("打开会话") { open([asset]) }
-                    Button("临时选择账号连接…") { actions.open([target], .temporary) }
-                    Button("选择账号并记住…") { actions.open([target], .remember) }
-                    Button("登录后执行…") { actions.editCommands(site, asset) }
-                    if opened { Button("切到已打开") { actions.focus(target) } }
-                    Button("复制地址") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(asset.address, forType: .string)
+                    if selected.count > 1 && selected.contains(asset.id) {
+                        Button("打开选中 \(selected.count) 项") { open(selectedAssets) }
+                        Button("复制选中 IP") { copyIPs(selectedAssets) }
+                        Button("清空选择", action: clearSelection)
+                    } else {
+                        Button("打开会话") { open([asset]) }.disabled(asset.isActive == false)
+                        if opened {
+                            Button("切到已打开") { actions.focus(target) }
+                            Button("关闭会话", role: .destructive) { actions.close(target) }
+                        }
+                        Divider()
+                        if asset.isActive != false {
+                            Button("临时选择账号连接…") { actions.open([target], .temporary) }
+                            Button("选择账号并记住…") { actions.open([target], .remember) }
+                            Button("登录后执行…") { actions.editCommands(site, asset) }
+                            Divider()
+                        }
+                        Button("复制名称") { copyText(asset.name) }
+                        Button(JumpSite.ipList([asset]).isEmpty ? "复制地址" : "复制 IP") {
+                            copyText(asset.address)
+                        }.disabled(asset.address.isEmpty)
                     }
                 }
-                .disabled(asset.isActive == false)
-                .help("\(asset.name) · \(asset.address) · ⌥ 双击临时选账号 · ⌘ 点按多选")
+                .help("\(asset.name) · \(asset.address) · ⌥ 双击临时选账号 · ⌘ 点按多选 · ⇧ 同组连续选择")
+                reorderable(label, id: asset.id, list: list, ids: ids)
             }
         }
     }

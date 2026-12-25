@@ -67,9 +67,18 @@ struct JumpServerSmoke {
         let same = try session.add("https://example.invalid")
         precondition(site === same)
         let second = try session.add("https://other.invalid")
+        let demo = JumpSite.Asset(id: "demo", name: "web", address: "192.0.2.1", orgId: nil, isActive: true)
+        let ipv6 = JumpSite.Asset(id: "v6", name: "db", address: "2001:db8::1", orgId: nil, isActive: false)
+        let dns = JumpSite.Asset(id: "dns", name: "web", address: "example.invalid", orgId: nil, isActive: true)
+        precondition(JumpSite.ipList([demo, dns, ipv6]) == "192.0.2.1\n2001:db8::1")
+        precondition(JumpSite.ipList([dns]).isEmpty)
+        precondition(site.displayName(demo) == "web")
+        site.showIP = true
+        precondition(site.displayName(demo) == "192.0.2.1（web）" && !second.showIP)
         session.place(second, at: 2)
         session.place(site, at: 2, relativeTo: second, after: true)
         let restoredSites = JumpServerSession(defaults: defaults)
+        precondition(restoredSites.sites.last?.showIP == true)
         precondition(restoredSites.sites.map(\.id) == [second.id, site.id])
         precondition(restoredSites.slot(second, roots: 4) == 2)
         precondition(restoredSites.slot(second, roots: 1) == 1)
@@ -125,7 +134,9 @@ struct JumpServerSmoke {
                     node_pagination:{has_more:true,next:'?node_cursor=next'}});
                 if (!parent && q.get('node_cursor')==='next') return ok({results:[{id:'2',name:'other',isParent:true}]});
                 if (parent==='1' && !q.has('include_assets'))
-                    return ok({results:[{id:'1:1',name:'child',isParent:true}]});
+                    return ok({results:[{id:'1:1',name:'child',isParent:true},
+                                        {id:'1:2',name:'other child',isParent:true}]});
+                if (parent==='1' && q.has('include_assets')) return ok({results:[]});
                 if (q.has('asset_offset')) return ok({results:[{id:'xyz',meta:{data:{id}}}]});
                 if (q.has('include_assets')) return ok({results:[],asset_pagination:{has_more:true,next_offset:1}});
                 return ok({results:[]});
@@ -182,12 +193,18 @@ struct JumpServerSmoke {
         try await site.authenticate()
         precondition(site.org == "org" && site.branches[""]?.folders.count == 2)
         precondition(!site.disclosure.shown && !site.disclosure.allAssets && site.disclosure.expanded.isEmpty)
+        let rootFolders = site.branches[""]?.folders ?? []
+        site.move("2", relativeTo: "1", after: false, in: "folders.", ids: rootFolders.map(\.id))
+        site.move(demo.id, relativeTo: ipv6.id, after: true, in: "assets.1", ids: [demo.id, ipv6.id])
+        precondition(site.ordered([demo, ipv6, dns], in: "assets.1") == [ipv6, demo, dns])
+        precondition(site.ordered([demo, ipv6], in: "assets.2") == [demo, ipv6])
         site.setShown(true)
         site.toggleAllAssets()
         site.toggle("1", collapseDescendants: false)
         site.toggle("1:1", collapseDescendants: false)
         await site.refresh()
         precondition(site.disclosure.shown && site.disclosure.allAssets && site.branches["1"] == nil)
+        precondition(site.ordered(rootFolders, in: "folders.").map(\.id) == ["2", "1"])
         await site.loadExpanded("1")
         precondition(site.branches["1"]?.folders.first?.id == "1:1")
         site.toggle("1", collapseDescendants: true)
@@ -195,15 +212,26 @@ struct JumpServerSmoke {
         site.toggle("1", collapseDescendants: false)
         site.setShown(false)
         await site.switchOrg(nil)
+        precondition(site.ordered([demo, ipv6], in: "assets.1") == [demo, ipv6])
         precondition(!site.disclosure.shown && !site.disclosure.allAssets && site.disclosure.expanded.isEmpty)
         await site.switchOrg("org")
+        precondition(site.ordered([demo, ipv6], in: "assets.1") == [ipv6, demo])
         precondition(!site.disclosure.shown && site.disclosure.allAssets && site.disclosure.expanded == ["1"])
         site.setShown(true)
         precondition(site.disclosure.allAssets && site.disclosure.expanded == ["1"])
         site.collapseAll()
         await site.refresh()
         precondition(!site.disclosure.shown && !site.disclosure.allAssets && site.disclosure.expanded.isEmpty)
+        let direct = try await site.group("1", recursive: false)
+        precondition(direct.isEmpty && site.branches["1:1"] == nil)
         let group = try await site.group("1")
+        precondition(JumpSite.ipList(group) == "192.0.2.1" && site.disclosure.expanded.isEmpty)
+        try await site.expand("1", recursive: false)
+        precondition(site.disclosure.expanded == ["1"])
+        try await site.expand("1", recursive: true)
+        precondition(site.disclosure.expanded == ["1", "1:1", "1:2"])
+        site.toggle("1", collapseDescendants: true)
+        precondition(site.disclosure.expanded.isEmpty)
         precondition(group.count == 1 && group == site.inventory)
         let page = try await client.assets(search: "a&b", offset: 0)
         let asset = page.results[0]
